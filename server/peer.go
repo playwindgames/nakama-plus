@@ -1016,20 +1016,32 @@ func (s *LocalPeer) processIncoming() {
 			if !ok {
 				return
 			}
-
-			switch msg.msgType {
-			case PeerMsg_NOTIFY:
-				s.onNotifyMsg(msg.data)
-
-			case PeerMsg_REMOTESTATE:
-				s.onMergeRemoteState(msg.data, false)
-
-			case PeerMsg_REMOTESTATEJOIN:
-				s.onMergeRemoteState(msg.data, true)
-
-			default:
-			}
+			s.handleIncoming(msg)
 		}
+	}
+}
+
+// handleIncoming 处理一条集群消息。playwind L8：逐条 recover ——
+// 原来 recover 只包在 processIncoming 整个 goroutine 外层，任何一条消息的处理 panic 都会让这个 goroutine 退出，
+// 该节点从此不再处理聊天直推、binary log、全量同步，且没有任何崩溃迹象。
+func (s *LocalPeer) handleIncoming(msg *peerMsg) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logger.Error("Recovered from panic handling peer message", zap.Int("msg_type", msg.msgType), zap.Any("error", r), zap.String("debug", string(debug.Stack())))
+		}
+	}()
+
+	switch msg.msgType {
+	case PeerMsg_NOTIFY:
+		s.onNotifyMsg(msg.data)
+
+	case PeerMsg_REMOTESTATE:
+		s.onMergeRemoteState(msg.data, false)
+
+	case PeerMsg_REMOTESTATEJOIN:
+		s.onMergeRemoteState(msg.data, true)
+
+	default:
 	}
 }
 
