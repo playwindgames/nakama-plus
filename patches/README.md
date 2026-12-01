@@ -26,6 +26,7 @@ GitHub 跨仓 compare API 返回 404。
 | `L4-console-fields.patch`  | console 三字段（900+ fork 号段，不带 UI）         | 字段可读写 + 号位不与上游冲突 + 编译期守卫  |
 | `L5-scheduler-hook.patch`  | 调度器集群钩子（`fnCanRun` + 两处插入点 + 观测）  | 行为测试 + 突变检查 M1~M3                   |
 | `L6-upstream-2538.patch`   | 我方修复 `#2538`                                  | 哨兵 S2 + 突变检查 M4                       |
+| `L7-group-stream-evict.patch` | 跨节点群组流驱逐（2026-12 集群缺陷评估 U2）；🔴 含 vendor（nakama-kit peer.proto 字段 901） | 单测 + 突变 M-u1..u5；nkmfd `test/cluster-invariants` C2 + 突变镜像 M7c |
 | `tooling-ci-gate.patch`    | 锁序检查器、回归套件、CI 门禁                     | 检查器自检 17 项                            |
 
 ⚠️ **`tooling-ci-gate.patch` 不是第七层。** L1~L6 是「把集群能力搬到新基底」的补丁栈，
@@ -42,7 +43,7 @@ L1 之后树里用的是 doublemo 的 `nakama-common`，而它的 `runtime.Nakam
 git worktree add /tmp/replay v3.40.0
 cd /tmp/replay
 for p in L1-module-path L2-cluster-peer L3-three-way L4-console-fields \
-         L5-scheduler-hook L6-upstream-2538 tooling-ci-gate; do
+         L5-scheduler-hook L6-upstream-2538 tooling-ci-gate L7-group-stream-evict; do
   git apply <本目录>/$p.patch || { echo "❌ $p"; break; }
 done
 ```
