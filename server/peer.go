@@ -1255,26 +1255,23 @@ func (s *LocalPeer) onMergeRemoteState(buf []byte, join bool) {
 		return
 	}
 
-	nodeNames := make(map[string]bool)
-	nodeMap := make(map[string]*pb.StateNode)
-	currentNode := s.endpoint.Name()
-	for _, stateNode := range state.GetNodes() {
-		if stateNode.Node == currentNode {
-			continue
-		}
+	trackerNodes, otherNodes := selectMergeTargets(&state, s.endpoint.Name(), s.binaryLog.GetVersionByNode)
 
-		if stateNode.Version <= s.binaryLog.GetVersionByNode(stateNode.Node) {
-			continue
-		}
-		nodeNames[stateNode.Node] = true
-		nodeMap[stateNode.Node] = stateNode
+	// 在线记录：按节点一次加锁整体替换（L11）
+	for node, stateNode := range trackerNodes {
+		start := time.Now()
+		s.tracker.ReplaceNodeState(node, stateNode.GetPresences())
+		s.logger.Debug("Replaced node presences from remote state.", zap.String("node", node), zap.Int("presences", len(stateNode.GetPresences())), zap.Int64("duration_us", time.Since(start).Microseconds()), zap.Bool("version_equal", otherNodes[node] == nil))
 	}
 
-	s.tracker.ClearTrackByNode(nodeNames)
+	// 匹配 / 组队索引与版本号：维持原判断（严格更新的版本才处理）
+	nodeNames := make(map[string]bool, len(otherNodes))
+	for node := range otherNodes {
+		nodeNames[node] = true
+	}
 	s.matchmaker.RemoveAll(nodeNames)
-	for node, stateNode := range nodeMap {
+	for node, stateNode := range otherNodes {
 		s.binaryLog.SetVersionByNode(node, stateNode.Version)
-		s.tracker.MergeRemoteState(node, stateNode.GetPresences())
 
 		matchmakerExtracts := make([]*MatchmakerExtract, len(stateNode.GetMatchmaker()))
 		for k, v := range stateNode.GetMatchmaker() {

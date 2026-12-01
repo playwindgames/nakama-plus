@@ -173,6 +173,8 @@ type Tracker interface {
 	// Loop stream
 	Range(fn func(sessionID uuid.UUID, presences []*Presence) bool)
 	MergeRemoteState(node string, presences []*pb.Presence)
+	// playwind L11：一次加锁内整体替换某节点的在线记录（全量同步用）
+	ReplaceNodeState(node string, presences []*pb.Presence)
 	ClearTrackByNode(nodes map[string]bool)
 	ClearRemoteTrack()
 	SetPeer(peer Peer)
