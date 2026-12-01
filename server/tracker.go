@@ -414,7 +414,8 @@ func (t *LocalTracker) Untrack(sessionID uuid.UUID, stream PresenceStream, userI
 		node = otherNode[0]
 	}
 
-	pc := presenceCompact{ID: PresenceID{Node: t.name, SessionID: sessionID}, Stream: stream, UserID: userID}
+	// playwind L10：查找键用记录所在的节点名（远端记录以远端节点名为键存放）；原来用 t.name，远端 Untrack 永远查不到（U3）
+	pc := presenceCompact{ID: PresenceID{Node: node, SessionID: sessionID}, Stream: stream, UserID: userID}
 	t.Lock()
 
 	bySession, anyTracked := t.presencesBySession[sessionID]
