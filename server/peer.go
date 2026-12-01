@@ -120,6 +120,7 @@ type (
 		cacher                 *PeerCacher
 		msgChan                chan *peerMsg
 		binaryLogBroadcastChan chan *binaryLogMsg
+		binaryLogDropped       atomic.Int64 // playwind L12：发送队列满被丢弃的累计数
 		wk                     *worker.WorkerPool
 		protojsonMarshaler     *protojson.MarshalOptions
 		protojsonUnmarshaler   *protojson.UnmarshalOptions
@@ -159,7 +160,7 @@ func NewLocalPeer(db *sql.DB, logger *zap.Logger, name string, metadata map[stri
 		leaderboardScheduler:   leaderboardScheduler,
 		inbox:                  NewPeerInbox(),
 		msgChan:                make(chan *peerMsg, c.BroadcastQueueSize),
-		binaryLogBroadcastChan: make(chan *binaryLogMsg, 16),
+		binaryLogBroadcastChan: make(chan *binaryLogMsg, c.binaryLogQueueSize()), // playwind L12
 		wk:                     worker.New(128),
 		messageRouter:          messageRouter,
 		protojsonMarshaler:     protojsonMarshaler,
@@ -855,12 +856,14 @@ func (s *LocalPeer) BinaryLogBroadcast(b *pb.BinaryLog, toQueue bool) {
 	case s.binaryLogBroadcastChan <- &binaryLogMsg{toQueue: toQueue, msg: b}:
 		// Binary log queued successfully
 	default:
+		// playwind L12：累计丢弃数随日志输出，便于在日志平台上看趋势（不改 Metrics 接口）
+		dropped := s.binaryLogDropped.Add(1)
 		s.logger.Warn("Binary log broadcast channel full, dropping message",
 			zap.String("node", b.Node),
 			zap.Int64("version", b.Version),
 			zap.Bool("to_queue", toQueue),
-			zap.Int("channel_capacity", cap(s.binaryLogBroadcastChan)))
-		// Consider implementing metrics to track dropped binary log messages
+			zap.Int("channel_capacity", cap(s.binaryLogBroadcastChan)),
+			zap.Int64("dropped_total", dropped))
 	}
 }
 
