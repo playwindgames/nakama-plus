@@ -31,6 +31,8 @@ GitHub 跨仓 compare API 返回 404。
 | `L9-peer-push-pull.patch` | `push_pull_interval` 赋给正确字段（U5）；单位不变 | 单测 + 突变 |
 | `L10-untrack-remote-node.patch` | 远端 Untrack 用记录所在节点名查找（U3） | 单测（修复前红）；C1「远端离开频道」 |
 | `L11-merge-self-heal.patch` | 全量同步对发送方自身「版本相等」放宽为替换在线记录（U1 第一步）；单锁 `ReplaceNodeState` | 单测 6 组 + 原子性（对照两步替换可见空窗）+ 突变 l11a/b；C1 同时连入 / 断开 / 加入频道自愈 |
+| `L12-binlog-queue.patch` | binary log 发送队列容量可配置（默认 16 = 原值）+ 丢弃累计数（U8） | 单测 + 突变（Clone 漏字段） |
+| `L13-rank-cache-reconcile.patch` | 排名缓存定期按 DB 对账（U6），默认关闭；用 num_score 作 generation，不回退、不删除 | 单测 10 组 + 突变；C4 并发组自愈、写入节点不回退 |
 | `tooling-ci-gate.patch`    | 锁序检查器、回归套件、CI 门禁                     | 检查器自检 17 项                            |
 
 ⚠️ **`tooling-ci-gate.patch` 不是第七层。** L1~L6 是「把集群能力搬到新基底」的补丁栈，
@@ -48,7 +50,8 @@ git worktree add /tmp/replay v3.40.0
 cd /tmp/replay
 for p in L1-module-path L2-cluster-peer L3-three-way L4-console-fields \
          L5-scheduler-hook L6-upstream-2538 tooling-ci-gate L7-group-stream-evict \
-         L8-peer-incoming-recover L9-peer-push-pull L10-untrack-remote-node L11-merge-self-heal; do
+         L8-peer-incoming-recover L9-peer-push-pull L10-untrack-remote-node L11-merge-self-heal \
+         L12-binlog-queue L13-rank-cache-reconcile; do
   git apply <本目录>/$p.patch || { echo "❌ $p"; break; }
 done
 ```

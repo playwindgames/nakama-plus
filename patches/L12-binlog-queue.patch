@@ -1,0 +1,146 @@
+L12-binlog-queue —— 见同名提交说明（2210a749d）：
+
+fix(cluster): L12 binary log 发送队列容量可配置 + 丢弃计数（U8）
+
+cluster.binary_log_queue_size，默认 16（= 原写死值，零行为变化）；Clone 同步。
+丢弃时 Warn 日志带 dropped_total 累计数（不改 Metrics 接口，审查 M10）。
+单测 + 突变（Clone 漏字段）→ 红。是否调大由 C4 的「总缺失不升」判据决定（审查 S6）。
+
+
+
+diff --git a/server/peer.go b/server/peer.go
+index d49f1471e..1bf4ebc15 100644
+--- a/server/peer.go
++++ b/server/peer.go
+@@ -120,6 +120,7 @@ type (
+ 		cacher                 *PeerCacher
+ 		msgChan                chan *peerMsg
+ 		binaryLogBroadcastChan chan *binaryLogMsg
++		binaryLogDropped       atomic.Int64 // playwind L12：发送队列满被丢弃的累计数
+ 		wk                     *worker.WorkerPool
+ 		protojsonMarshaler     *protojson.MarshalOptions
+ 		protojsonUnmarshaler   *protojson.UnmarshalOptions
+@@ -159,7 +160,7 @@ func NewLocalPeer(db *sql.DB, logger *zap.Logger, name string, metadata map[stri
+ 		leaderboardScheduler:   leaderboardScheduler,
+ 		inbox:                  NewPeerInbox(),
+ 		msgChan:                make(chan *peerMsg, c.BroadcastQueueSize),
+-		binaryLogBroadcastChan: make(chan *binaryLogMsg, 16),
++		binaryLogBroadcastChan: make(chan *binaryLogMsg, c.binaryLogQueueSize()), // playwind L12
+ 		wk:                     worker.New(128),
+ 		messageRouter:          messageRouter,
+ 		protojsonMarshaler:     protojsonMarshaler,
+@@ -855,12 +856,14 @@ func (s *LocalPeer) BinaryLogBroadcast(b *pb.BinaryLog, toQueue bool) {
+ 	case s.binaryLogBroadcastChan <- &binaryLogMsg{toQueue: toQueue, msg: b}:
+ 		// Binary log queued successfully
+ 	default:
++		// playwind L12：累计丢弃数随日志输出，便于在日志平台上看趋势（不改 Metrics 接口）
++		dropped := s.binaryLogDropped.Add(1)
+ 		s.logger.Warn("Binary log broadcast channel full, dropping message",
+ 			zap.String("node", b.Node),
+ 			zap.Int64("version", b.Version),
+ 			zap.Bool("to_queue", toQueue),
+-			zap.Int("channel_capacity", cap(s.binaryLogBroadcastChan)))
+-		// Consider implementing metrics to track dropped binary log messages
++			zap.Int("channel_capacity", cap(s.binaryLogBroadcastChan)),
++			zap.Int64("dropped_total", dropped))
+ 	}
+ }
+ 
+diff --git a/server/peer_binlog_queue_test.go b/server/peer_binlog_queue_test.go
+new file mode 100644
+index 000000000..fc791d7af
+--- /dev/null
++++ b/server/peer_binlog_queue_test.go
+@@ -0,0 +1,47 @@
++// Copyright 2026 Playwind. Patch layer L12 (binary log queue) tests.
++package server
++
++import (
++	"testing"
++
++	"github.com/doublemo/nakama-kit/pb"
++	"go.uber.org/zap"
++	"go.uber.org/zap/zaptest/observer"
++)
++
++func TestBinaryLogQueueSize(t *testing.T) {
++	t.Run("默认 16（= 原来写死的值，零行为变化）", func(t *testing.T) {
++		if got := NewPeerConfig().binaryLogQueueSize(); got != 16 {
++			t.Fatalf("got %d", got)
++		}
++	})
++	t.Run("配置 1024 生效，且 Clone 后不丢", func(t *testing.T) {
++		c := NewPeerConfig()
++		c.BinaryLogQueueSize = 1024
++		if got := c.Clone().binaryLogQueueSize(); got != 1024 {
++			t.Fatalf("clone got %d", got)
++		}
++	})
++	t.Run("非正数回落到默认", func(t *testing.T) {
++		c := NewPeerConfig()
++		c.BinaryLogQueueSize = -1
++		if got := c.binaryLogQueueSize(); got != 16 {
++			t.Fatalf("got %d", got)
++		}
++	})
++}
++
++func TestBinaryLogDropCounted(t *testing.T) {
++	core, logs := observer.New(zap.WarnLevel)
++	s := &LocalPeer{logger: zap.New(core), binaryLogBroadcastChan: make(chan *binaryLogMsg, 1)}
++	for i := 0; i < 3; i++ {
++		s.BinaryLogBroadcast(&pb.BinaryLog{Node: "n", Version: int64(i)}, false)
++	}
++	entries := logs.FilterMessage("Binary log broadcast channel full, dropping message").All()
++	if len(entries) != 2 {
++		t.Fatalf("drop logs = %d, want 2", len(entries))
++	}
++	if got := entries[1].ContextMap()["dropped_total"]; got != int64(2) {
++		t.Fatalf("dropped_total = %v, want 2", got)
++	}
++}
+diff --git a/server/peer_config.go b/server/peer_config.go
+index 3fa4da8ea..06645f545 100644
+--- a/server/peer_config.go
++++ b/server/peer_config.go
+@@ -22,6 +22,7 @@ type (
+ 		RetransmitMult      int                     `yaml:"retransmit_mult" json:"retransmit_mult" usage:"retransmit_mult is the multiplier used to determine the maximum number of retransmissions attempted, Default value is 2"`
+ 		MaxGossipPacketSize int                     `yaml:"max_gossip_packet_size" json:"max_gossip_packet_size" usage:"max_gossip_packet_size Maximum number of bytes that memberlist will put in a packet (this will be for UDP packets by default with a NetTransport), Default value is 1400"`
+ 		BroadcastQueueSize  int                     `yaml:"broadcast_queue_size" json:"broadcast_queue_size" usage:"broadcast message queue size"`
++		BinaryLogQueueSize  int                     `yaml:"binary_log_queue_size" json:"binary_log_queue_size" usage:"Capacity of the outgoing binary log queue; messages are dropped (and counted) when full. Default 16."`
+ 		Members             []string                `yaml:"members" json:"members" usage:""`
+ 		SecretKey           string                  `yaml:"secret_key" json:"secretKey" usage:" SecretKey is used to initialize the primary encryption key in a keyring.The value should be either 16, 24, or 32 bytes to select AES-128,AES-192, or AES-256."`
+ 		Etcd                *kit.EtcdClientv3Config `yaml:"etcd" json:"etcd" usage:"Etcd config"`
+@@ -54,6 +55,7 @@ func (c *PeerConfig) Clone() *PeerConfig {
+ 		RetransmitMult:      c.RetransmitMult,
+ 		MaxGossipPacketSize: c.MaxGossipPacketSize,
+ 		BroadcastQueueSize:  c.BroadcastQueueSize,
++		BinaryLogQueueSize:  c.BinaryLogQueueSize,
+ 		Members:             make([]string, len(c.Members)),
+ 		SecretKey:           c.SecretKey,
+ 		LeaderElection:      c.LeaderElection,
+@@ -131,12 +133,23 @@ func toMemberlistConfig(s Peer, name string, c *PeerConfig) *memberlist.Config {
+ 	return cfg
+ }
+ 
++// playwind L12：binary log 发送队列容量。默认 16 = 原来写死的值（零行为变化），由项目配置显式调大（U8）。
++const defaultBinaryLogQueueSize = 16
++
++func (c *PeerConfig) binaryLogQueueSize() int {
++	if c == nil || c.BinaryLogQueueSize <= 0 {
++		return defaultBinaryLogQueueSize
++	}
++	return c.BinaryLogQueueSize
++}
++
+ func NewPeerConfig() *PeerConfig {
+ 	return &PeerConfig{
+ 		Addr:               "0.0.0.0",
+ 		Port:               0,
+ 		BroadcastQueueSize: 128,
+-		Members:            make([]string, 0),
++		BinaryLogQueueSize: defaultBinaryLogQueueSize,
++		Members:           make([]string, 0),
+ 		Grpc:               kit.NewGrpcConfig(),
+ 		LeaderElection:     true,
+ 		Weight:             1,

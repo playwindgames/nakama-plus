@@ -1305,6 +1305,8 @@ type LeaderboardConfig struct {
 	CallbackQueueSize    int      `yaml:"callback_queue_size" json:"callback_queue_size" usage:"Size of the leaderboard and tournament callback queue that sequences expiry/reset/end invocations. Default 65536."`
 	CallbackQueueWorkers int      `yaml:"callback_queue_workers" json:"callback_queue_workers" usage:"Number of workers to use for concurrent processing of leaderboard and tournament callbacks. Default 8."`
 	RankCacheWorkers     int      `yaml:"rank_cache_workers" json:"rank_cache_workers" usage:"The number of parallel workers to use while populating leaderboard rank cache from the database. Higher number of workers usually makes the process faster but at the cost of increased database load. Default 1."`
+	// playwind L13
+	RankCacheReconcileIntervalSec int `yaml:"rank_cache_reconcile_interval_sec" json:"rank_cache_reconcile_interval_sec" usage:"Periodically re-read ranked leaderboards from the database and repair this node's rank cache (cluster: incremental sync can lose updates). Seconds; 0 disables. Default 0."`
 }
 
 func (cfg *LeaderboardConfig) Clone() *LeaderboardConfig {
