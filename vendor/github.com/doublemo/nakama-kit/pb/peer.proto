@@ -101,8 +101,17 @@ message Peer{
             string matchSignalReply = 29;
             Match.State matchStateReply = 30;
             realtime.Envelope nkEnvelope = 31;
+            // playwind L7（fork 号段 900+）：跨节点群组流驱逐，见 server/peer_group_evict.go
+            StreamUserLeave streamUserLeave = 901;
         }
     }
+}
+
+// playwind L7：让每个节点把某用户从某条流上摘掉（只处理接收节点本地的会话）。
+// ⚠️ 本文件在 vendor 下 —— 任何一次 `go mod vendor` 都会抹掉本改动，见 patches/L7-group-stream-evict.patch。
+message StreamUserLeave {
+    PresenceStream stream = 1;
+    string user_id = 2;
 }
 
 message Recipienter {

@@ -61,6 +61,10 @@ func (s *LocalPeer) onRequest(frame *pb.Frame) {
 		s.ToClient(request.GetNkEnvelope(), request.GetRecipient())
 		return
 
+	case *pb.Peer_Envelope_StreamUserLeave: // playwind L7
+		handleStreamUserLeave(s.logger, s.tracker, s.endpoint.Name(), request.GetStreamUserLeave())
+		return
+
 	case *pb.Peer_Envelope_SingleSocket:
 		s.singleSocket(request.GetSingleSocket())
 		return

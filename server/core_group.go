@@ -595,6 +595,8 @@ VALUES ($1, $2, $3, $4, $5, $6::UUID, $7::UUID, $8, $9, $10, $10)`
 			}
 		}
 	}
+	// playwind L7：上面只能处理本节点的会话；通知其它节点处理各自本地的会话。
+	broadcastStreamUserLeave(logger, router, stream, []uuid.UUID{userID})
 
 	logger.Info("Successfully left group.", zap.String("group_id", groupID.String()), zap.String("user_id", userID.String()))
 	return nil
@@ -939,6 +941,8 @@ VALUES ($1, $2, $3, $4, $5, $6::UUID, $7::UUID, $8, $9, $10, $10)`
 			}
 		}
 	}
+	// playwind L7：只广播实际被封禁的人（kicked 集合），不用入参 userIDs —— 部分失败时不能越权驱逐。
+	broadcastStreamUserLeave(logger, router, stream, keysOf(kicked))
 
 	return nil
 }
@@ -1115,6 +1119,8 @@ VALUES ($1, $2, $3, $4, $5, $6::UUID, $7::UUID, $8, $9, $10, $10)`
 			}
 		}
 	}
+	// playwind L7：只广播实际被踢的人（kicked 集合），不用入参 userIDs —— 部分失败时不能越权驱逐。
+	broadcastStreamUserLeave(logger, router, stream, keysOf(kicked))
 
 	return nil
 }
