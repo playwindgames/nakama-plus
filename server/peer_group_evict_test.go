@@ -7,6 +7,7 @@ import (
 	"github.com/doublemo/nakama-kit/pb"
 	"github.com/gofrs/uuid/v5"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // evictFakeTracker：只实现本层用到的两个方法；其余方法调用会因内嵌 nil 接口而 panic（即「不该被调用」）。
@@ -126,17 +127,26 @@ func TestHandleStreamUserLeave(t *testing.T) {
 	for name, msg := range malformed {
 		t.Run("畸形："+name, func(t *testing.T) {
 			ft := &evictFakeTracker{presences: []*Presence{evictPresence("me", s1, a)}}
-			if n := handleStreamUserLeave(zap.NewNop(), ft, "me", msg); n != 0 || len(ft.untracked) != 0 {
+			core, logs := observer.New(zap.DebugLevel)
+			if n := handleStreamUserLeave(zap.New(core), ft, "me", msg); n != 0 || len(ft.untracked) != 0 {
 				t.Fatalf("n=%d untracked=%v", n, ft.untracked)
+			}
+			// 必须是「校验拒绝」，不能是「panic 后被 recover 兜住」—— recover 只是最后一道防线
+			if logs.FilterMessage("Recovered from panic in stream user leave.").Len() != 0 {
+				t.Fatalf("畸形输入走到了 panic 路径，校验缺失")
 			}
 		})
 	}
 
 	t.Run("下游 panic 被兜住（不能让 peer 处理 goroutine 退出）", func(t *testing.T) {
 		ft := &evictFakeTracker{panicOnList: true}
+		core, logs := observer.New(zap.DebugLevel)
 		msg := &pb.StreamUserLeave{Stream: presenceStream2PB(stream), UserId: a.String()}
-		if n := handleStreamUserLeave(zap.NewNop(), ft, "me", msg); n != 0 {
+		if n := handleStreamUserLeave(zap.New(core), ft, "me", msg); n != 0 {
 			t.Fatalf("n=%d", n)
+		}
+		if logs.FilterMessage("Recovered from panic in stream user leave.").Len() != 1 {
+			t.Fatalf("panic 没有被记录")
 		}
 	})
 }
