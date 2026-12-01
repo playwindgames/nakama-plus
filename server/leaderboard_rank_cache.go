@@ -479,15 +479,7 @@ func leaderboardCacheInitWorker(
 
 		// Current expiry for this leaderboard.
 		// This matches calculateTournamentDeadlines
-		var expiryUnix int64
-		if leaderboard.ResetSchedule != nil {
-			expiryUnix = leaderboard.ResetSchedule.Next(nowTime).UTC().Unix()
-			if leaderboard.EndTime > 0 && expiryUnix > leaderboard.EndTime {
-				expiryUnix = leaderboard.EndTime
-			}
-		} else {
-			expiryUnix = leaderboard.EndTime
-		}
+		expiryUnix := currentLeaderboardExpiry(leaderboard, nowTime) // playwind L13：抽出与对账共用，语义不变
 
 		if expiryUnix != 0 && expiryUnix <= nowTime.Unix() {
 			// Last scores for this leaderboard have expired, do not cache them.
