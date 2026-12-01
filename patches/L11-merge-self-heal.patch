@@ -1,0 +1,292 @@
+L11-merge-self-heal —— 见同名提交说明（baa236a6f）：
+
+fix(cluster): L11 全量同步自愈在线记录（U1 第一步 / F38）
+
+- selectMergeTargets：只对发送方自身、版本相等的那一项放宽为「替换在线记录」；
+  第三方节点与匹配 / 组队索引维持原判断（不扩散别人的丢失）
+- ReplaceNodeState：一次加锁内清空 + 合并（原两步之间读者会看到该节点为空，审查 M1）
+- Debug 日志 duration_us：用于开销测量
+单测：6 种版本组合；原子性（对照：原两步替换 1.5s 内被读者观察到 31720 次空窗，新实现 0 次）；
+突变 l11a（去掉相等放宽）/ l11b（放宽到第三方节点）→ 均红。
+
+
+
+diff --git a/server/match_common_test.go b/server/match_common_test.go
+index 4cd8caaee..580207ddc 100644
+--- a/server/match_common_test.go
++++ b/server/match_common_test.go
+@@ -263,6 +263,7 @@ func (s *testTracker) ListPresenceIDByStream(stream PresenceStream) []*PresenceI
+ func (s *testTracker) ListPresenceIDByStreams(fill map[PresenceStream][]*PresenceID)  {}
+ func (s *testTracker) Range(fn func(sessionID uuid.UUID, presences []*Presence) bool) {}
+ func (s *testTracker) MergeRemoteState(node string, presences []*pb.Presence)         {}
++func (s *testTracker) ReplaceNodeState(node string, presences []*pb.Presence)         {}
+ func (s *testTracker) ClearTrackByNode(nodes map[string]bool)                         {}
+ func (s *testTracker) ClearRemoteTrack()                                              {}
+ func (s *testTracker) SetPeer(peer Peer)                                              {}
+diff --git a/server/peer.go b/server/peer.go
+index 6eb068173..2667be96d 100644
+--- a/server/peer.go
++++ b/server/peer.go
+@@ -1255,26 +1255,23 @@ func (s *LocalPeer) onMergeRemoteState(buf []byte, join bool) {
+ 		return
+ 	}
+ 
+-	nodeNames := make(map[string]bool)
+-	nodeMap := make(map[string]*pb.StateNode)
+-	currentNode := s.endpoint.Name()
+-	for _, stateNode := range state.GetNodes() {
+-		if stateNode.Node == currentNode {
+-			continue
+-		}
++	trackerNodes, otherNodes := selectMergeTargets(&state, s.endpoint.Name(), s.binaryLog.GetVersionByNode)
+ 
+-		if stateNode.Version <= s.binaryLog.GetVersionByNode(stateNode.Node) {
+-			continue
+-		}
+-		nodeNames[stateNode.Node] = true
+-		nodeMap[stateNode.Node] = stateNode
++	// 在线记录：按节点一次加锁整体替换（L11）
++	for node, stateNode := range trackerNodes {
++		start := time.Now()
++		s.tracker.ReplaceNodeState(node, stateNode.GetPresences())
++		s.logger.Debug("Replaced node presences from remote state.", zap.String("node", node), zap.Int("presences", len(stateNode.GetPresences())), zap.Int64("duration_us", time.Since(start).Microseconds()), zap.Bool("version_equal", otherNodes[node] == nil))
+ 	}
+ 
+-	s.tracker.ClearTrackByNode(nodeNames)
++	// 匹配 / 组队索引与版本号：维持原判断（严格更新的版本才处理）
++	nodeNames := make(map[string]bool, len(otherNodes))
++	for node := range otherNodes {
++		nodeNames[node] = true
++	}
+ 	s.matchmaker.RemoveAll(nodeNames)
+-	for node, stateNode := range nodeMap {
++	for node, stateNode := range otherNodes {
+ 		s.binaryLog.SetVersionByNode(node, stateNode.Version)
+-		s.tracker.MergeRemoteState(node, stateNode.GetPresences())
+ 
+ 		matchmakerExtracts := make([]*MatchmakerExtract, len(stateNode.GetMatchmaker()))
+ 		for k, v := range stateNode.GetMatchmaker() {
+diff --git a/server/peer_merge.go b/server/peer_merge.go
+new file mode 100644
+index 000000000..76a88ab8b
+--- /dev/null
++++ b/server/peer_merge.go
+@@ -0,0 +1,40 @@
++// Copyright 2026 Playwind. Patch layer L11 (merge self-heal).
++//
++// 全量同步（memberlist push/pull）自愈在线记录（评估 U1 第一步 / 台账 F38）。
++//
++// 背景：binary log 按「节点 → 已见过的最大版本」去重，gossip 乱序时先发后到的事件被当成重复丢掉；
++// 之后「已见版本」已被后到的消息推到最新，全量同步的判断 `Version <= 已见版本` 也跳过 ⇒ 永久不自愈。
++//
++// 做法：只对**发送方自己的那一项**（stateNode.Node == state.Node）放宽为「版本相等也替换在线记录」。
++// 安全性：发送方的快照版本号在遍历在线记录**之前**读取（peer.go LocalState），快照内容至少和该版本一样新。
++// 只放宽发送方自身：快照里还带着它对第三方节点的视图，那份视图自己就可能丢过事件，放宽会把别人的丢失扩散过来。
++// 只放宽在线记录：匹配 / 组队索引在同一分支里有 RemoveAll / Insert / SyncData，维持原判断。
++package server
++
++import "github.com/doublemo/nakama-kit/pb"
++
++// selectMergeTargets 决定一份远端快照里，哪些节点的在线记录要整体替换（trackerNodes），
++// 哪些节点的匹配 / 组队索引与版本号要更新（otherNodes）。
++//   - 当前节点：都不收
++//   - 版本严格更新：两边都收（与原逻辑一致）
++//   - 发送方自身且版本相等：只收进 trackerNodes（L11 放宽）
++//   - 其它：都不收
++func selectMergeTargets(state *pb.State, currentNode string, seen func(node string) int64) (trackerNodes, otherNodes map[string]*pb.StateNode) {
++	trackerNodes = make(map[string]*pb.StateNode)
++	otherNodes = make(map[string]*pb.StateNode)
++	for _, stateNode := range state.GetNodes() {
++		node := stateNode.GetNode()
++		if node == "" || node == currentNode {
++			continue
++		}
++		v := seen(node)
++		switch {
++		case stateNode.GetVersion() > v:
++			trackerNodes[node] = stateNode
++			otherNodes[node] = stateNode
++		case stateNode.GetVersion() == v && node == state.GetNode():
++			trackerNodes[node] = stateNode
++		}
++	}
++	return trackerNodes, otherNodes
++}
+diff --git a/server/peer_merge_test.go b/server/peer_merge_test.go
+new file mode 100644
+index 000000000..c2bc72130
+--- /dev/null
++++ b/server/peer_merge_test.go
+@@ -0,0 +1,102 @@
++// Copyright 2026 Playwind. Patch layer L11 (merge self-heal) tests.
++package server
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/doublemo/nakama-kit/pb"
++	"github.com/gofrs/uuid/v5"
++)
++
++func TestSelectMergeTargets(t *testing.T) {
++	seen := map[string]int64{"sender": 100, "third": 50, "me": 7}
++	get := func(n string) int64 { return seen[n] }
++	cases := []struct {
++		name          string
++		node          string
++		version       int64
++		wantTracker   bool
++		wantOther     bool
++	}{
++		{"发送方自身、版本相等 → 只替换在线记录（L11 放宽）", "sender", 100, true, false},
++		{"发送方自身、版本更大 → 两边都处理", "sender", 101, true, true},
++		{"发送方自身、版本更小 → 都不处理", "sender", 99, false, false},
++		{"第三方节点、版本相等 → 都不处理（不扩散别人的丢失）", "third", 50, false, false},
++		{"第三方节点、版本更大 → 两边都处理（原逻辑）", "third", 51, true, true},
++		{"当前节点 → 都不处理", "me", 1000, false, false},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			state := &pb.State{Node: "sender", Nodes: []*pb.StateNode{{Node: c.node, Version: c.version}}}
++			tr, ot := selectMergeTargets(state, "me", get)
++			if (tr[c.node] != nil) != c.wantTracker || (ot[c.node] != nil) != c.wantOther {
++				t.Fatalf("tracker=%v other=%v, want %v %v", tr[c.node] != nil, ot[c.node] != nil, c.wantTracker, c.wantOther)
++			}
++		})
++	}
++}
++
++// ReplaceNodeState 必须原子：并发读者永远不会看到该节点「一条都没有」。
++// 对照：用原来的 ClearTrackByNode + MergeRemoteState 两步做同样的替换，读者能观察到空窗。
++func TestReplaceNodeStateAtomic(t *testing.T) {
++	stream := PresenceStream{Mode: StreamModeChannel, Label: "room"}
++	mk := func(n int) []*pb.Presence {
++		out := make([]*pb.Presence, n)
++		for i := range out {
++			out[i] = &pb.Presence{
++				SessionID: uuid.Must(uuid.NewV4()).String(),
++				UserID:    uuid.Must(uuid.NewV4()).String(),
++				Node:      "remote",
++				Stream:    []*pb.PresenceStream{presenceStream2PB(stream)},
++				Meta:      []*pb.PresenceMeta{{Hidden: true}},
++			}
++		}
++		return out
++	}
++
++	observeEmpty := func(t *testing.T, replace func(tr Tracker, ps []*pb.Presence)) int64 {
++		tr := StartLocalTracker(logger, cfg, NewLocalSessionRegistry(metrics), nil, metrics, protojsonMarshaler)
++		defer tr.Stop()
++		tr.MergeRemoteState("remote", mk(200))
++
++		var empty atomic.Int64
++		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
++		defer cancel()
++		var wg sync.WaitGroup
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for ctx.Err() == nil {
++				if len(tr.ListByStream(stream, true, true)) == 0 {
++					empty.Add(1)
++				}
++			}
++		}()
++		for ctx.Err() == nil {
++			replace(tr, mk(200))
++		}
++		wg.Wait()
++		return empty.Load()
++	}
++
++	t.Run("ReplaceNodeState：读者从不见空", func(t *testing.T) {
++		if n := observeEmpty(t, func(tr Tracker, ps []*pb.Presence) { tr.ReplaceNodeState("remote", ps) }); n != 0 {
++			t.Fatalf("读者观察到 %d 次空窗", n)
++		}
++	})
++
++	t.Run("对照：两步替换会出现空窗（证明本测试能看见空窗）", func(t *testing.T) {
++		n := observeEmpty(t, func(tr Tracker, ps []*pb.Presence) {
++			tr.ClearTrackByNode(map[string]bool{"remote": true})
++			tr.MergeRemoteState("remote", ps)
++		})
++		if n == 0 {
++			t.Skip("这次没观察到两步之间的空窗（调度相关）；对照不成立时上面的 PASS 不足为证，重跑")
++		}
++		t.Logf("两步替换：读者观察到 %d 次空窗", n)
++	})
++}
+diff --git a/server/peer_tracker.go b/server/peer_tracker.go
+index e6e22be1e..638cb7432 100644
+--- a/server/peer_tracker.go
++++ b/server/peer_tracker.go
+@@ -33,6 +33,23 @@ func (t *LocalTracker) Range(fn func(sessionID uuid.UUID, presences []*Presence)
+ 
+ func (t *LocalTracker) MergeRemoteState(fromNode string, presences []*pb.Presence) {
+ 	t.Lock()
++	t.mergeRemoteStateLocked(presences)
++	t.Unlock()
++}
++
++// ReplaceNodeState 在**一次加锁**内把 node 的在线记录整体替换为 presences。
++// playwind L11：原来全量同步是 ClearTrackByNode + MergeRemoteState 两次加锁，两步之间读者会看到
++// 该节点一条在线记录都没有（发给远端玩家的通知没有投递目标、加入频道返回的成员列表缺人）。
++// L11 之后空闲期每次 push/pull 都会走这里，所以必须原子（审查 M1）。
++func (t *LocalTracker) ReplaceNodeState(node string, presences []*pb.Presence) {
++	t.Lock()
++	t.clearTrackByNodeLocked(map[string]bool{node: true})
++	t.mergeRemoteStateLocked(presences)
++	t.Unlock()
++}
++
++// mergeRemoteStateLocked：调用方须持有 t 的写锁。
++func (t *LocalTracker) mergeRemoteStateLocked(presences []*pb.Presence) {
+ 	for _, presence := range presences {
+ 		sessionID := uuid.FromStringOrNil(presence.GetSessionID())
+ 		userID := uuid.FromStringOrNil(presence.GetUserID())
+@@ -71,7 +88,6 @@ func (t *LocalTracker) MergeRemoteState(fromNode string, presences []*pb.Presenc
+ 			}
+ 		}
+ 	}
+-	t.Unlock()
+ }
+ 
+ func (t *LocalTracker) ClearRemoteTrack() {
+@@ -116,6 +132,12 @@ func (t *LocalTracker) ClearRemoteTrack() {
+ 
+ func (t *LocalTracker) ClearTrackByNode(nodes map[string]bool) {
+ 	t.Lock()
++	t.clearTrackByNodeLocked(nodes)
++	t.Unlock()
++}
++
++// clearTrackByNodeLocked：调用方须持有 t 的写锁。
++func (t *LocalTracker) clearTrackByNodeLocked(nodes map[string]bool) {
+ 	for sessionID, bySession := range t.presencesBySession {
+ 		deleted := false
+ 		for pc := range bySession {
+@@ -151,7 +173,6 @@ func (t *LocalTracker) ClearTrackByNode(nodes map[string]bool) {
+ 			delete(t.presencesBySession, sessionID)
+ 		}
+ 	}
+-	t.Unlock()
+ }
+ 
+ func (t *LocalTracker) TrackPeer(sessionID uuid.UUID, userID uuid.UUID, ops []*TrackerOp) {
+diff --git a/server/tracker.go b/server/tracker.go
+index c95b88e4b..9010fbc08 100644
+--- a/server/tracker.go
++++ b/server/tracker.go
+@@ -173,6 +173,8 @@ type Tracker interface {
+ 	// Loop stream
+ 	Range(fn func(sessionID uuid.UUID, presences []*Presence) bool)
+ 	MergeRemoteState(node string, presences []*pb.Presence)
++	// playwind L11：一次加锁内整体替换某节点的在线记录（全量同步用）
++	ReplaceNodeState(node string, presences []*pb.Presence)
+ 	ClearTrackByNode(nodes map[string]bool)
+ 	ClearRemoteTrack()
+ 	SetPeer(peer Peer)
