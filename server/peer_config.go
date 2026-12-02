@@ -22,6 +22,7 @@ type (
 		RetransmitMult      int                     `yaml:"retransmit_mult" json:"retransmit_mult" usage:"retransmit_mult is the multiplier used to determine the maximum number of retransmissions attempted, Default value is 2"`
 		MaxGossipPacketSize int                     `yaml:"max_gossip_packet_size" json:"max_gossip_packet_size" usage:"max_gossip_packet_size Maximum number of bytes that memberlist will put in a packet (this will be for UDP packets by default with a NetTransport), Default value is 1400"`
 		BroadcastQueueSize  int                     `yaml:"broadcast_queue_size" json:"broadcast_queue_size" usage:"broadcast message queue size"`
+		BinaryLogQueueSize  int                     `yaml:"binary_log_queue_size" json:"binary_log_queue_size" usage:"Capacity of the outgoing binary log queue; messages are dropped (and counted) when full. Default 16."`
 		Members             []string                `yaml:"members" json:"members" usage:""`
 		SecretKey           string                  `yaml:"secret_key" json:"secretKey" usage:" SecretKey is used to initialize the primary encryption key in a keyring.The value should be either 16, 24, or 32 bytes to select AES-128,AES-192, or AES-256."`
 		Etcd                *kit.EtcdClientv3Config `yaml:"etcd" json:"etcd" usage:"Etcd config"`
@@ -54,6 +55,7 @@ func (c *PeerConfig) Clone() *PeerConfig {
 		RetransmitMult:      c.RetransmitMult,
 		MaxGossipPacketSize: c.MaxGossipPacketSize,
 		BroadcastQueueSize:  c.BroadcastQueueSize,
+		BinaryLogQueueSize:  c.BinaryLogQueueSize,
 		Members:             make([]string, len(c.Members)),
 		SecretKey:           c.SecretKey,
 		LeaderElection:      c.LeaderElection,
@@ -132,12 +134,23 @@ func toMemberlistConfig(s Peer, name string, c *PeerConfig) *memberlist.Config {
 	return cfg
 }
 
+// playwind L12：binary log 发送队列容量。默认 16 = 原来写死的值（零行为变化），由项目配置显式调大（U8）。
+const defaultBinaryLogQueueSize = 16
+
+func (c *PeerConfig) binaryLogQueueSize() int {
+	if c == nil || c.BinaryLogQueueSize <= 0 {
+		return defaultBinaryLogQueueSize
+	}
+	return c.BinaryLogQueueSize
+}
+
 func NewPeerConfig() *PeerConfig {
 	return &PeerConfig{
 		Addr:               "0.0.0.0",
 		Port:               0,
 		BroadcastQueueSize: 128,
-		Members:            make([]string, 0),
+		BinaryLogQueueSize: defaultBinaryLogQueueSize,
+		Members:           make([]string, 0),
 		Grpc:               kit.NewGrpcConfig(),
 		LeaderElection:     true,
 		Weight:             1,
