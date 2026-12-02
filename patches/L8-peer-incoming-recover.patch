@@ -1,0 +1,122 @@
+L8-peer-incoming-recover —— 见同名提交说明（c4312de15）：
+
+fix(cluster): L8 peer 消息逐条 recover——一次 panic 不再让节点永久停止处理集群消息
+
+原来 recover 只包在 processIncoming 整个 goroutine 外层（peer.go:1003-1033），
+任何一条消息的处理 panic 都会让该 goroutine 退出：之后聊天直推、binary log、全量同步
+都不再处理，且无崩溃迹象。改为 handleIncoming 逐条 recover。
+单测：连续两条必 panic 的消息都被逐条兜住；突变（逐条 recover 后重新 panic）→ 红。
+
+
+
+diff --git a/server/peer.go b/server/peer.go
+index d49f1471e..6eb068173 100644
+--- a/server/peer.go
++++ b/server/peer.go
+@@ -1016,20 +1016,32 @@ func (s *LocalPeer) processIncoming() {
+ 			if !ok {
+ 				return
+ 			}
++			s.handleIncoming(msg)
++		}
++	}
++}
+ 
+-			switch msg.msgType {
+-			case PeerMsg_NOTIFY:
+-				s.onNotifyMsg(msg.data)
++// handleIncoming 处理一条集群消息。playwind L8：逐条 recover ——
++// 原来 recover 只包在 processIncoming 整个 goroutine 外层，任何一条消息的处理 panic 都会让这个 goroutine 退出，
++// 该节点从此不再处理聊天直推、binary log、全量同步，且没有任何崩溃迹象。
++func (s *LocalPeer) handleIncoming(msg *peerMsg) {
++	defer func() {
++		if r := recover(); r != nil {
++			s.logger.Error("Recovered from panic handling peer message", zap.Int("msg_type", msg.msgType), zap.Any("error", r), zap.String("debug", string(debug.Stack())))
++		}
++	}()
+ 
+-			case PeerMsg_REMOTESTATE:
+-				s.onMergeRemoteState(msg.data, false)
++	switch msg.msgType {
++	case PeerMsg_NOTIFY:
++		s.onNotifyMsg(msg.data)
+ 
+-			case PeerMsg_REMOTESTATEJOIN:
+-				s.onMergeRemoteState(msg.data, true)
++	case PeerMsg_REMOTESTATE:
++		s.onMergeRemoteState(msg.data, false)
+ 
+-			default:
+-			}
+-		}
++	case PeerMsg_REMOTESTATEJOIN:
++		s.onMergeRemoteState(msg.data, true)
++
++	default:
+ 	}
+ }
+ 
+diff --git a/server/peer_incoming_test.go b/server/peer_incoming_test.go
+new file mode 100644
+index 000000000..d0304129d
+--- /dev/null
++++ b/server/peer_incoming_test.go
+@@ -0,0 +1,58 @@
++// Copyright 2026 Playwind. Patch layer L8 (peer incoming recover) tests.
++package server
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/doublemo/nakama-kit/pb"
++	"go.uber.org/zap"
++	"go.uber.org/zap/zaptest/observer"
++	"google.golang.org/protobuf/proto"
++)
++
++// panicPing 构造一条处理时必然 panic 的消息：带 inbox 的 Ping 请求会回包，
++// 回包要查 s.members —— 测试里的 LocalPeer 没有初始化 members（nil）⇒ 空指针 panic。
++func panicPing(t *testing.T) *peerMsg {
++	b, err := proto.Marshal(&pb.Frame{
++		Inbox:   "x",
++		Node:    "other",
++		Payload: &pb.Frame_Envelope{Envelope: &pb.Peer_Envelope{Cid: "REQ", Payload: &pb.Peer_Envelope_Ping{Ping: "PING"}}},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &peerMsg{msgType: PeerMsg_NOTIFY, data: b}
++}
++
++func TestProcessIncomingSurvivesPanic(t *testing.T) {
++	core, logs := observer.New(zap.DebugLevel)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	s := &LocalPeer{logger: zap.New(core), ctx: ctx, msgChan: make(chan *peerMsg, 4)}
++
++	done := make(chan struct{})
++	go func() {
++		s.processIncoming()
++		close(done)
++	}()
++
++	// 两条都会 panic：第一条之后循环必须还活着，第二条也被处理（同样被逐条兜住）
++	s.msgChan <- panicPing(t)
++	s.msgChan <- panicPing(t)
++
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) && logs.FilterMessage("Recovered from panic handling peer message").Len() < 2 {
++		time.Sleep(10 * time.Millisecond)
++	}
++	if n := logs.FilterMessage("Recovered from panic handling peer message").Len(); n != 2 {
++		t.Fatalf("逐条 recover 次数 = %d，want 2（第一次 panic 后循环没有继续）；外层 recover 次数 = %d",
++			n, logs.FilterMessage("Recovered from panic in processIncoming").Len())
++	}
++	select {
++	case <-done:
++		t.Fatal("processIncoming 退出了")
++	default:
++	}
++}

@@ -1,0 +1,72 @@
+L10-untrack-remote-node —— 见同名提交说明（230b9f567）：
+
+fix(cluster): L10 远端 Untrack 用记录所在节点名查找（U3）
+
+tracker.go Untrack 构造查找键时用了 t.name（本节点名），远端复制来的记录以远端节点名为键，
+远端发来的单条 Untrack（离开频道、清状态）永远不生效，另一节点残留幽灵在线直到断线。
+单测：修复前红（剩 1 条），修复后绿；对照：本地路径的 Untrack 不碰远端记录。
+
+影响面：远端 Untrack 生效后，对局 / 组队的宿主节点会开始收到离开事件（tracker.go:1055-1096）。
+fd/ad/wd 服务端代码对 registerMatch / matchCreate / party / matchmaker 0 命中
+（阳性对照 registerRpc 均命中）；客户端是否直接用中继对局 / 组队未核实。
+
+
+
+diff --git a/server/tracker.go b/server/tracker.go
+index fff7920de..c95b88e4b 100644
+--- a/server/tracker.go
++++ b/server/tracker.go
+@@ -414,7 +414,8 @@ func (t *LocalTracker) Untrack(sessionID uuid.UUID, stream PresenceStream, userI
+ 		node = otherNode[0]
+ 	}
+ 
+-	pc := presenceCompact{ID: PresenceID{Node: t.name, SessionID: sessionID}, Stream: stream, UserID: userID}
++	// playwind L10：查找键用记录所在的节点名（远端记录以远端节点名为键存放）；原来用 t.name，远端 Untrack 永远查不到（U3）
++	pc := presenceCompact{ID: PresenceID{Node: node, SessionID: sessionID}, Stream: stream, UserID: userID}
+ 	t.Lock()
+ 
+ 	bySession, anyTracked := t.presencesBySession[sessionID]
+diff --git a/server/tracker_untrack_test.go b/server/tracker_untrack_test.go
+new file mode 100644
+index 000000000..23e9fb510
+--- /dev/null
++++ b/server/tracker_untrack_test.go
+@@ -0,0 +1,38 @@
++// Copyright 2026 Playwind. Patch layer L10 (remote untrack node key) tests.
++package server
++
++import (
++	"context"
++	"testing"
++
++	"github.com/gofrs/uuid/v5"
++)
++
++// 远端复制来的在线记录以远端节点名为键存放；Untrack(..., otherNode) 必须用该节点名查找（U3）。
++// 用 hidden 记录：不产生在线事件，不需要 status registry / 事件分发。
++func TestUntrackRemoteNode(t *testing.T) {
++	tr := StartLocalTracker(logger, cfg, NewLocalSessionRegistry(metrics), nil, metrics, protojsonMarshaler)
++	defer tr.Stop()
++
++	stream := PresenceStream{Mode: StreamModeChannel, Label: "room"}
++	sid, uid := uuid.Must(uuid.NewV4()), uuid.Must(uuid.NewV4())
++	ops := []*TrackerOp{{Stream: stream, Meta: PresenceMeta{Hidden: true}}}
++
++	if !tr.TrackMulti(context.Background(), sid, ops, uid, "other") {
++		t.Fatal("远端 TrackMulti 返回 false")
++	}
++	if n := len(tr.ListByStream(stream, true, true)); n != 1 {
++		t.Fatalf("远端记录数 = %d, want 1", n)
++	}
++
++	// 对照：不带节点名的 Untrack 是本地路径，不应碰远端记录
++	tr.Untrack(sid, stream, uid)
++	if n := len(tr.ListByStream(stream, true, true)); n != 1 {
++		t.Fatalf("本地 Untrack 误删了远端记录：剩 %d", n)
++	}
++
++	tr.Untrack(sid, stream, uid, "other")
++	if n := len(tr.ListByStream(stream, true, true)); n != 0 {
++		t.Fatalf("远端 Untrack 没有生效：剩 %d 条（U3）", n)
++	}
++}

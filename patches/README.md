@@ -27,6 +27,10 @@ GitHub 跨仓 compare API 返回 404。
 | `L5-scheduler-hook.patch`  | 调度器集群钩子（`fnCanRun` + 两处插入点 + 观测）  | 行为测试 + 突变检查 M1~M3                   |
 | `L6-upstream-2538.patch`   | 我方修复 `#2538`                                  | 哨兵 S2 + 突变检查 M4                       |
 | `L7-group-stream-evict.patch` | 跨节点群组流驱逐（2026-12 集群缺陷评估 U2）；🔴 含 vendor（nakama-kit peer.proto 字段 901） | 单测 + 突变 M-u1..u5；nkmfd `test/cluster-invariants` C2 + 突变镜像 M7c |
+| `L8-peer-incoming-recover.patch` | peer 消息逐条 recover（一次 panic 不再让节点永久停止处理集群消息） | 单测（连续两条必 panic 消息）+ 突变 |
+| `L9-peer-push-pull.patch` | `push_pull_interval` 赋给正确字段（U5）；单位不变 | 单测 + 突变 |
+| `L10-untrack-remote-node.patch` | 远端 Untrack 用记录所在节点名查找（U3） | 单测（修复前红）；C1「远端离开频道」 |
+| `L11-merge-self-heal.patch` | 全量同步对发送方自身「版本相等」放宽为替换在线记录（U1 第一步）；单锁 `ReplaceNodeState` | 单测 6 组 + 原子性（对照两步替换可见空窗）+ 突变 l11a/b；C1 同时连入 / 断开 / 加入频道自愈 |
 | `L12-binlog-queue.patch` | binary log 发送队列容量可配置（默认 16 = 原值）+ 丢弃累计数（U8） | 单测 + 突变（Clone 漏字段） |
 | `L13-rank-cache-reconcile.patch` | 排名缓存定期按 DB 对账（U6），默认关闭；用 num_score 作 generation，不回退、不删除 | 单测 10 组 + 突变；C4 并发组自愈、写入节点不回退 |
 | `tooling-ci-gate.patch`    | 锁序检查器、回归套件、CI 门禁                     | 检查器自检 17 项                            |
@@ -46,6 +50,7 @@ git worktree add /tmp/replay v3.40.0
 cd /tmp/replay
 for p in L1-module-path L2-cluster-peer L3-three-way L4-console-fields \
          L5-scheduler-hook L6-upstream-2538 tooling-ci-gate L7-group-stream-evict \
+         L8-peer-incoming-recover L9-peer-push-pull L10-untrack-remote-node L11-merge-self-heal \
          L12-binlog-queue L13-rank-cache-reconcile; do
   git apply <本目录>/$p.patch || { echo "❌ $p"; break; }
 done
