@@ -1,0 +1,2316 @@
+L7-group-stream-evict —— 跨节点群组流驱逐（评估 U2）
+
+层性质：我方修复层（同 L6）。只影响 group 的踢 / 封 / 退三个入口（含 console 踢人、运行时 nk.group*）。
+内容：
+  - vendor/github.com/doublemo/nakama-kit/pb/peer.proto：Peer.Envelope oneof 新增
+    StreamUserLeave streamUserLeave = 901（fork 号段 900+），及 message StreamUserLeave。
+  - peer.pb.go 重生成：protoc v5.27.3 + protoc-gen-go v1.36.8（与原生成物一致；
+    对照：用同一工具重生成未修改的 proto，与原文件逐字节相同）。
+  - server/peer_group_evict.go：evictLocalStreamUser / broadcastStreamUserLeave / handleStreamUserLeave。
+  - server/peer_request.go：onRequest 新分支。
+  - server/core_group.go：三个入口在原有本地处理后广播；Kick / Ban 只广播实际被处理的 kicked 集合。
+
+🔴 vendor 改动：任何一次 `go mod vendor` 都会抹掉 peer.proto / peer.pb.go 的改动 —— 重放本补丁即可恢复。
+🔵 新旧节点混跑：旧节点收到不认识的 oneof，Payload 为 nil，onRequest 走 default 什么也不做（已实测）。
+
+守卫：
+  - 单测 server/peer_group_evict_test.go；单测突变 M-u1..u5 全部变红。
+  - 集群用例 nkmfd test/cluster-invariants C2（10 条契约）：基线 6/6 跨节点红 → L7 全绿；
+    V3（发起节点视图因 U1 漏掉被踢者）绿；突变镜像 M7c（Kick 广播入参 userIDs）→「部分失败不越权」红。
+
+diff --git a/server/core_group.go b/server/core_group.go
+index d7abbd3f7..0080ae484 100644
+--- a/server/core_group.go
++++ b/server/core_group.go
+@@ -595,6 +595,8 @@ VALUES ($1, $2, $3, $4, $5, $6::UUID, $7::UUID, $8, $9, $10, $10)`
+ 			}
+ 		}
+ 	}
++	// playwind L7：上面只能处理本节点的会话；通知其它节点处理各自本地的会话。
++	broadcastStreamUserLeave(logger, router, stream, []uuid.UUID{userID})
+ 
+ 	logger.Info("Successfully left group.", zap.String("group_id", groupID.String()), zap.String("user_id", userID.String()))
+ 	return nil
+@@ -939,6 +941,8 @@ VALUES ($1, $2, $3, $4, $5, $6::UUID, $7::UUID, $8, $9, $10, $10)`
+ 			}
+ 		}
+ 	}
++	// playwind L7：只广播实际被封禁的人（kicked 集合），不用入参 userIDs —— 部分失败时不能越权驱逐。
++	broadcastStreamUserLeave(logger, router, stream, keysOf(kicked))
+ 
+ 	return nil
+ }
+@@ -1115,6 +1119,8 @@ VALUES ($1, $2, $3, $4, $5, $6::UUID, $7::UUID, $8, $9, $10, $10)`
+ 			}
+ 		}
+ 	}
++	// playwind L7：只广播实际被踢的人（kicked 集合），不用入参 userIDs —— 部分失败时不能越权驱逐。
++	broadcastStreamUserLeave(logger, router, stream, keysOf(kicked))
+ 
+ 	return nil
+ }
+diff --git a/server/peer_group_evict.go b/server/peer_group_evict.go
+new file mode 100644
+index 000000000..49a29cfe4
+--- /dev/null
++++ b/server/peer_group_evict.go
+@@ -0,0 +1,92 @@
++// Copyright 2026 Playwind. Patch layer L7 (group stream evict).
++//
++// 跨节点群组流驱逐（评估 U2）。
++//
++// 背景：KickGroupUsers / BanGroupUsers / LeaveGroup 只能对**本节点**的会话执行 UserLeave
++// （stream_manager.go:94-96 遇到远端会话直接返回 ErrNodeNotFound）。被处理的人如果连在另一个节点，
++// 他仍留在群聊流里：继续收消息、继续能发言，直到重连。
++//
++// 做法：三个入口在原有本地处理之后，按 userID 可靠广播一条 StreamUserLeave；
++// 每个节点收到后只处理自己本地的会话。以 userID 为键，不依赖发起节点的 tracker 视图
++// （该视图会因 U1 缺条目）。
++//
++// ⚠️ 新信封定义在 vendor/github.com/doublemo/nakama-kit/pb/peer.proto（字段号 901），
++//    任何一次 `go mod vendor` 都会抹掉，见 patches/L7-group-stream-evict.patch。
++package server
++
++import (
++	"fmt"
++
++	"github.com/doublemo/nakama-kit/pb"
++	"github.com/gofrs/uuid/v5"
++	"go.uber.org/zap"
++)
++
++// evictLocalStreamUser 把 userID 在本节点（nodeName）上的所有会话从 stream 上摘掉，返回处理的条数。
++// 直接从流的在线记录里过滤，不绕道通知流。本地 Untrack 会照常广播 UntrackPeer 给其它节点。
++func evictLocalStreamUser(tracker Tracker, nodeName string, stream PresenceStream, userID uuid.UUID) int {
++	count := 0
++	for _, p := range tracker.ListByStream(stream, true, true) {
++		if p.UserID != userID || p.ID.Node != nodeName {
++			continue
++		}
++		tracker.Untrack(p.ID.SessionID, stream, userID)
++		count++
++	}
++	return count
++}
++
++// broadcastStreamUserLeave 通知集群内其它节点：把这些用户从 stream 上摘掉。
++// 单机模式（没有 peer）直接返回。只能传入**实际被处理**的用户（审查 H1：踢人部分失败时不能越权驱逐）。
++func broadcastStreamUserLeave(logger *zap.Logger, router MessageRouter, stream PresenceStream, userIDs []uuid.UUID) {
++	if len(userIDs) == 0 {
++		return
++	}
++	peer, ok := router.GetPeer()
++	if !ok || peer == nil {
++		return
++	}
++	pbStream := presenceStream2PB(stream)
++	for _, userID := range userIDs {
++		peer.Broadcast(&pb.Peer_Envelope{Payload: &pb.Peer_Envelope_StreamUserLeave{StreamUserLeave: &pb.StreamUserLeave{
++			Stream: pbStream,
++			UserId: userID.String(),
++		}}}, true)
++	}
++	logger.Debug("Broadcast stream user leave.", zap.Int("count", len(userIDs)), zap.Uint8("mode", stream.Mode), zap.String("subject", stream.Subject.String()))
++}
++
++// handleStreamUserLeave 是接收端：校验输入、只处理本地会话。畸形输入只记日志，绝不 panic ——
++// peer 的消息处理 goroutine 里一次 panic 会让该节点永久停止处理集群消息（peer.go processIncoming）。
++func handleStreamUserLeave(logger *zap.Logger, tracker Tracker, nodeName string, msg *pb.StreamUserLeave) (count int) {
++	defer func() {
++		if r := recover(); r != nil {
++			logger.Error("Recovered from panic in stream user leave.", zap.Any("error", r))
++			count = 0
++		}
++	}()
++	if msg == nil || msg.GetStream() == nil {
++		logger.Error("Invalid stream user leave: missing stream.")
++		return 0
++	}
++	userID, err := uuid.FromString(msg.GetUserId())
++	if err != nil {
++		logger.Error("Invalid stream user leave: bad user id.", zap.String("user_id", msg.GetUserId()))
++		return 0
++	}
++	stream := pb2PresenceStream(msg.GetStream())
++	count = evictLocalStreamUser(tracker, nodeName, stream, userID)
++	// Info：让生产能看到它在工作（审查 M7）。只有踢、封、退才会产生，量很小。
++	logger.Info("Evicted user from stream on remote request.",
++		zap.String("user_id", userID.String()), zap.String("stream", fmt.Sprintf("%d:%s", stream.Mode, stream.Subject)), zap.Int("count", count))
++	return count
++}
++
++// keysOf 把 map 集合转成切片（kicked / banned 集合 → 广播列表）。
++func keysOf(set map[uuid.UUID]struct{}) []uuid.UUID {
++	out := make([]uuid.UUID, 0, len(set))
++	for k := range set {
++		out = append(out, k)
++	}
++	return out
++}
+diff --git a/server/peer_group_evict_test.go b/server/peer_group_evict_test.go
+new file mode 100644
+index 000000000..1396309c0
+--- /dev/null
++++ b/server/peer_group_evict_test.go
+@@ -0,0 +1,160 @@
++// Copyright 2026 Playwind. Patch layer L7 (group stream evict) tests.
++package server
++
++import (
++	"testing"
++
++	"github.com/doublemo/nakama-kit/pb"
++	"github.com/gofrs/uuid/v5"
++	"go.uber.org/zap"
++	"go.uber.org/zap/zaptest/observer"
++)
++
++// evictFakeTracker：只实现本层用到的两个方法；其余方法调用会因内嵌 nil 接口而 panic（即「不该被调用」）。
++type evictFakeTracker struct {
++	Tracker
++	presences  []*Presence
++	untracked  []uuid.UUID
++	panicOnList bool
++}
++
++func (f *evictFakeTracker) ListByStream(stream PresenceStream, includeHidden, includeNotHidden bool) []*Presence {
++	if f.panicOnList {
++		panic("boom")
++	}
++	return f.presences
++}
++
++func (f *evictFakeTracker) Untrack(sessionID uuid.UUID, stream PresenceStream, userID uuid.UUID, otherNode ...string) {
++	f.untracked = append(f.untracked, sessionID)
++}
++
++type evictFakePeer struct {
++	Peer
++	sent []*pb.Peer_Envelope
++	rel  []bool
++}
++
++func (p *evictFakePeer) Broadcast(msg *pb.Peer_Envelope, reliable bool) {
++	p.sent = append(p.sent, msg)
++	p.rel = append(p.rel, reliable)
++}
++
++type evictRouter struct {
++	DummyMessageRouter
++	peer Peer
++}
++
++func (r *evictRouter) GetPeer() (Peer, bool) { return r.peer, r.peer != nil }
++
++func evictPresence(node string, sid, uid uuid.UUID) *Presence {
++	return &Presence{ID: PresenceID{Node: node, SessionID: sid}, UserID: uid}
++}
++
++func TestEvictLocalStreamUser(t *testing.T) {
++	stream := PresenceStream{Mode: StreamModeGroup, Subject: uuid.Must(uuid.NewV4())}
++	a, b := uuid.Must(uuid.NewV4()), uuid.Must(uuid.NewV4())
++	s1, s2, s3, s4 := uuid.Must(uuid.NewV4()), uuid.Must(uuid.NewV4()), uuid.Must(uuid.NewV4()), uuid.Must(uuid.NewV4())
++	ft := &evictFakeTracker{presences: []*Presence{
++		evictPresence("me", s1, a),
++		evictPresence("me", s2, a), // 同一用户本节点第二个会话（多端）
++		evictPresence("me", s3, b), // 别人
++		evictPresence("other", s4, a), // 同一用户在别的节点 —— 由那个节点自己处理
++	}}
++
++	n := evictLocalStreamUser(ft, "me", stream, a)
++
++	if n != 2 {
++		t.Fatalf("count = %d, want 2", n)
++	}
++	if len(ft.untracked) != 2 || ft.untracked[0] != s1 || ft.untracked[1] != s2 {
++		t.Fatalf("untracked = %v, want [%v %v]", ft.untracked, s1, s2)
++	}
++}
++
++func TestBroadcastStreamUserLeave(t *testing.T) {
++	stream := PresenceStream{Mode: StreamModeGroup, Subject: uuid.Must(uuid.NewV4())}
++	users := []uuid.UUID{uuid.Must(uuid.NewV4()), uuid.Must(uuid.NewV4()), uuid.Must(uuid.NewV4())}
++
++	t.Run("单机模式不广播也不 panic", func(t *testing.T) {
++		broadcastStreamUserLeave(zap.NewNop(), &evictRouter{}, stream, users)
++	})
++
++	t.Run("每个用户一条可靠广播，流与用户可往返", func(t *testing.T) {
++		fp := &evictFakePeer{}
++		broadcastStreamUserLeave(zap.NewNop(), &evictRouter{peer: fp}, stream, users)
++		if len(fp.sent) != len(users) {
++			t.Fatalf("sent %d, want %d", len(fp.sent), len(users))
++		}
++		for i, env := range fp.sent {
++			if !fp.rel[i] {
++				t.Fatalf("broadcast %d not reliable", i)
++			}
++			m := env.GetStreamUserLeave()
++			if m == nil || m.GetUserId() != users[i].String() || pb2PresenceStream(m.GetStream()) != stream {
++				t.Fatalf("broadcast %d = %v", i, env)
++			}
++		}
++	})
++
++	t.Run("空名单不广播", func(t *testing.T) {
++		fp := &evictFakePeer{}
++		broadcastStreamUserLeave(zap.NewNop(), &evictRouter{peer: fp}, stream, nil)
++		if len(fp.sent) != 0 {
++			t.Fatalf("sent %d, want 0", len(fp.sent))
++		}
++	})
++}
++
++func TestHandleStreamUserLeave(t *testing.T) {
++	stream := PresenceStream{Mode: StreamModeGroup, Subject: uuid.Must(uuid.NewV4())}
++	a := uuid.Must(uuid.NewV4())
++	s1 := uuid.Must(uuid.NewV4())
++
++	t.Run("正常信封：驱逐本地会话", func(t *testing.T) {
++		ft := &evictFakeTracker{presences: []*Presence{evictPresence("me", s1, a)}}
++		msg := &pb.StreamUserLeave{Stream: presenceStream2PB(stream), UserId: a.String()}
++		if n := handleStreamUserLeave(zap.NewNop(), ft, "me", msg); n != 1 || len(ft.untracked) != 1 {
++			t.Fatalf("n=%d untracked=%v", n, ft.untracked)
++		}
++	})
++
++	malformed := map[string]*pb.StreamUserLeave{
++		"nil 信封":    nil,
++		"缺 stream":  {UserId: a.String()},
++		"非法 userId": {Stream: presenceStream2PB(stream), UserId: "not-a-uuid"},
++	}
++	for name, msg := range malformed {
++		t.Run("畸形："+name, func(t *testing.T) {
++			ft := &evictFakeTracker{presences: []*Presence{evictPresence("me", s1, a)}}
++			core, logs := observer.New(zap.DebugLevel)
++			if n := handleStreamUserLeave(zap.New(core), ft, "me", msg); n != 0 || len(ft.untracked) != 0 {
++				t.Fatalf("n=%d untracked=%v", n, ft.untracked)
++			}
++			// 必须是「校验拒绝」，不能是「panic 后被 recover 兜住」—— recover 只是最后一道防线
++			if logs.FilterMessage("Recovered from panic in stream user leave.").Len() != 0 {
++				t.Fatalf("畸形输入走到了 panic 路径，校验缺失")
++			}
++		})
++	}
++
++	t.Run("下游 panic 被兜住（不能让 peer 处理 goroutine 退出）", func(t *testing.T) {
++		ft := &evictFakeTracker{panicOnList: true}
++		core, logs := observer.New(zap.DebugLevel)
++		msg := &pb.StreamUserLeave{Stream: presenceStream2PB(stream), UserId: a.String()}
++		if n := handleStreamUserLeave(zap.New(core), ft, "me", msg); n != 0 {
++			t.Fatalf("n=%d", n)
++		}
++		if logs.FilterMessage("Recovered from panic in stream user leave.").Len() != 1 {
++			t.Fatalf("panic 没有被记录")
++		}
++	})
++}
++
++func TestKeysOf(t *testing.T) {
++	a, b := uuid.Must(uuid.NewV4()), uuid.Must(uuid.NewV4())
++	got := keysOf(map[uuid.UUID]struct{}{a: {}, b: {}})
++	if len(got) != 2 || !((got[0] == a && got[1] == b) || (got[0] == b && got[1] == a)) {
++		t.Fatalf("keysOf = %v", got)
++	}
++}
+diff --git a/server/peer_request.go b/server/peer_request.go
+index 7ca6cb218..247e79a1f 100644
+--- a/server/peer_request.go
++++ b/server/peer_request.go
+@@ -61,6 +61,10 @@ func (s *LocalPeer) onRequest(frame *pb.Frame) {
+ 		s.ToClient(request.GetNkEnvelope(), request.GetRecipient())
+ 		return
+ 
++	case *pb.Peer_Envelope_StreamUserLeave: // playwind L7
++		handleStreamUserLeave(s.logger, s.tracker, s.endpoint.Name(), request.GetStreamUserLeave())
++		return
++
+ 	case *pb.Peer_Envelope_SingleSocket:
+ 		s.singleSocket(request.GetSingleSocket())
+ 		return
+diff --git a/vendor/github.com/doublemo/nakama-kit/pb/peer.pb.go b/vendor/github.com/doublemo/nakama-kit/pb/peer.pb.go
+index 9925c40b6..f7ee445af 100644
+--- a/vendor/github.com/doublemo/nakama-kit/pb/peer.pb.go
++++ b/vendor/github.com/doublemo/nakama-kit/pb/peer.pb.go
+@@ -91,7 +91,7 @@ func (x Recipienter_Role) Number() protoreflect.EnumNumber {
+ 
+ // Deprecated: Use Recipienter_Role.Descriptor instead.
+ func (Recipienter_Role) EnumDescriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{1, 0}
++	return file_peer_proto_rawDescGZIP(), []int{2, 0}
+ }
+ 
+ type NodeMeta_Status int32
+@@ -143,7 +143,7 @@ func (x NodeMeta_Status) Number() protoreflect.EnumNumber {
+ 
+ // Deprecated: Use NodeMeta_Status.Descriptor instead.
+ func (NodeMeta_Status) EnumDescriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{11, 0}
++	return file_peer_proto_rawDescGZIP(), []int{12, 0}
+ }
+ 
+ type NodeMeta_Balancer int32
+@@ -195,7 +195,7 @@ func (x NodeMeta_Balancer) Number() protoreflect.EnumNumber {
+ 
+ // Deprecated: Use NodeMeta_Balancer.Descriptor instead.
+ func (NodeMeta_Balancer) EnumDescriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{11, 1}
++	return file_peer_proto_rawDescGZIP(), []int{12, 1}
+ }
+ 
+ type Peer struct {
+@@ -234,6 +234,60 @@ func (*Peer) Descriptor() ([]byte, []int) {
+ 	return file_peer_proto_rawDescGZIP(), []int{0}
+ }
+ 
++// playwind L7：让每个节点把某用户从某条流上摘掉（只处理接收节点本地的会话）。
++// ⚠️ 本文件在 vendor 下 —— 任何一次 `go mod vendor` 都会抹掉本改动，见 patches/L7-group-stream-evict.patch。
++type StreamUserLeave struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Stream        *PresenceStream        `protobuf:"bytes,1,opt,name=stream,proto3" json:"stream,omitempty"`
++	UserId        string                 `protobuf:"bytes,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *StreamUserLeave) Reset() {
++	*x = StreamUserLeave{}
++	mi := &file_peer_proto_msgTypes[1]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *StreamUserLeave) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*StreamUserLeave) ProtoMessage() {}
++
++func (x *StreamUserLeave) ProtoReflect() protoreflect.Message {
++	mi := &file_peer_proto_msgTypes[1]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use StreamUserLeave.ProtoReflect.Descriptor instead.
++func (*StreamUserLeave) Descriptor() ([]byte, []int) {
++	return file_peer_proto_rawDescGZIP(), []int{1}
++}
++
++func (x *StreamUserLeave) GetStream() *PresenceStream {
++	if x != nil {
++		return x.Stream
++	}
++	return nil
++}
++
++func (x *StreamUserLeave) GetUserId() string {
++	if x != nil {
++		return x.UserId
++	}
++	return ""
++}
++
+ type Recipienter struct {
+ 	state  protoimpl.MessageState `protogen:"open.v1"`
+ 	Action Recipienter_Role       `protobuf:"varint,1,opt,name=action,proto3,enum=nakama.peer.Recipienter_Role" json:"action,omitempty"`
+@@ -248,7 +302,7 @@ type Recipienter struct {
+ 
+ func (x *Recipienter) Reset() {
+ 	*x = Recipienter{}
+-	mi := &file_peer_proto_msgTypes[1]
++	mi := &file_peer_proto_msgTypes[2]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -260,7 +314,7 @@ func (x *Recipienter) String() string {
+ func (*Recipienter) ProtoMessage() {}
+ 
+ func (x *Recipienter) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[1]
++	mi := &file_peer_proto_msgTypes[2]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -273,7 +327,7 @@ func (x *Recipienter) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Recipienter.ProtoReflect.Descriptor instead.
+ func (*Recipienter) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{1}
++	return file_peer_proto_rawDescGZIP(), []int{2}
+ }
+ 
+ func (x *Recipienter) GetAction() Recipienter_Role {
+@@ -343,7 +397,7 @@ type Frame struct {
+ 
+ func (x *Frame) Reset() {
+ 	*x = Frame{}
+-	mi := &file_peer_proto_msgTypes[2]
++	mi := &file_peer_proto_msgTypes[3]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -355,7 +409,7 @@ func (x *Frame) String() string {
+ func (*Frame) ProtoMessage() {}
+ 
+ func (x *Frame) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[2]
++	mi := &file_peer_proto_msgTypes[3]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -368,7 +422,7 @@ func (x *Frame) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Frame.ProtoReflect.Descriptor instead.
+ func (*Frame) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{2}
++	return file_peer_proto_rawDescGZIP(), []int{3}
+ }
+ 
+ func (x *Frame) GetId() string {
+@@ -481,7 +535,7 @@ type Disconnect struct {
+ 
+ func (x *Disconnect) Reset() {
+ 	*x = Disconnect{}
+-	mi := &file_peer_proto_msgTypes[3]
++	mi := &file_peer_proto_msgTypes[4]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -493,7 +547,7 @@ func (x *Disconnect) String() string {
+ func (*Disconnect) ProtoMessage() {}
+ 
+ func (x *Disconnect) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[3]
++	mi := &file_peer_proto_msgTypes[4]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -506,7 +560,7 @@ func (x *Disconnect) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Disconnect.ProtoReflect.Descriptor instead.
+ func (*Disconnect) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{3}
++	return file_peer_proto_rawDescGZIP(), []int{4}
+ }
+ 
+ func (x *Disconnect) GetSessionID() string {
+@@ -540,7 +594,7 @@ type State struct {
+ 
+ func (x *State) Reset() {
+ 	*x = State{}
+-	mi := &file_peer_proto_msgTypes[4]
++	mi := &file_peer_proto_msgTypes[5]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -552,7 +606,7 @@ func (x *State) String() string {
+ func (*State) ProtoMessage() {}
+ 
+ func (x *State) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[4]
++	mi := &file_peer_proto_msgTypes[5]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -565,7 +619,7 @@ func (x *State) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use State.ProtoReflect.Descriptor instead.
+ func (*State) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{4}
++	return file_peer_proto_rawDescGZIP(), []int{5}
+ }
+ 
+ func (x *State) GetNode() string {
+@@ -595,7 +649,7 @@ type StateNode struct {
+ 
+ func (x *StateNode) Reset() {
+ 	*x = StateNode{}
+-	mi := &file_peer_proto_msgTypes[5]
++	mi := &file_peer_proto_msgTypes[6]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -607,7 +661,7 @@ func (x *StateNode) String() string {
+ func (*StateNode) ProtoMessage() {}
+ 
+ func (x *StateNode) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[5]
++	mi := &file_peer_proto_msgTypes[6]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -620,7 +674,7 @@ func (x *StateNode) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use StateNode.ProtoReflect.Descriptor instead.
+ func (*StateNode) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{5}
++	return file_peer_proto_rawDescGZIP(), []int{6}
+ }
+ 
+ func (x *StateNode) GetNode() string {
+@@ -679,7 +733,7 @@ type Status struct {
+ 
+ func (x *Status) Reset() {
+ 	*x = Status{}
+-	mi := &file_peer_proto_msgTypes[6]
++	mi := &file_peer_proto_msgTypes[7]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -691,7 +745,7 @@ func (x *Status) String() string {
+ func (*Status) ProtoMessage() {}
+ 
+ func (x *Status) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[6]
++	mi := &file_peer_proto_msgTypes[7]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -704,7 +758,7 @@ func (x *Status) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Status.ProtoReflect.Descriptor instead.
+ func (*Status) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{6}
++	return file_peer_proto_rawDescGZIP(), []int{7}
+ }
+ 
+ func (x *Status) GetName() string {
+@@ -801,7 +855,7 @@ type PresenceID struct {
+ 
+ func (x *PresenceID) Reset() {
+ 	*x = PresenceID{}
+-	mi := &file_peer_proto_msgTypes[7]
++	mi := &file_peer_proto_msgTypes[8]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -813,7 +867,7 @@ func (x *PresenceID) String() string {
+ func (*PresenceID) ProtoMessage() {}
+ 
+ func (x *PresenceID) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[7]
++	mi := &file_peer_proto_msgTypes[8]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -826,7 +880,7 @@ func (x *PresenceID) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use PresenceID.ProtoReflect.Descriptor instead.
+ func (*PresenceID) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{7}
++	return file_peer_proto_rawDescGZIP(), []int{8}
+ }
+ 
+ func (x *PresenceID) GetSessionID() string {
+@@ -856,7 +910,7 @@ type Presence struct {
+ 
+ func (x *Presence) Reset() {
+ 	*x = Presence{}
+-	mi := &file_peer_proto_msgTypes[8]
++	mi := &file_peer_proto_msgTypes[9]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -868,7 +922,7 @@ func (x *Presence) String() string {
+ func (*Presence) ProtoMessage() {}
+ 
+ func (x *Presence) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[8]
++	mi := &file_peer_proto_msgTypes[9]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -881,7 +935,7 @@ func (x *Presence) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Presence.ProtoReflect.Descriptor instead.
+ func (*Presence) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{8}
++	return file_peer_proto_rawDescGZIP(), []int{9}
+ }
+ 
+ func (x *Presence) GetSessionID() string {
+@@ -931,7 +985,7 @@ type PresenceStream struct {
+ 
+ func (x *PresenceStream) Reset() {
+ 	*x = PresenceStream{}
+-	mi := &file_peer_proto_msgTypes[9]
++	mi := &file_peer_proto_msgTypes[10]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -943,7 +997,7 @@ func (x *PresenceStream) String() string {
+ func (*PresenceStream) ProtoMessage() {}
+ 
+ func (x *PresenceStream) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[9]
++	mi := &file_peer_proto_msgTypes[10]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -956,7 +1010,7 @@ func (x *PresenceStream) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use PresenceStream.ProtoReflect.Descriptor instead.
+ func (*PresenceStream) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{9}
++	return file_peer_proto_rawDescGZIP(), []int{10}
+ }
+ 
+ func (x *PresenceStream) GetMode() uint32 {
+@@ -1001,7 +1055,7 @@ type PresenceMeta struct {
+ 
+ func (x *PresenceMeta) Reset() {
+ 	*x = PresenceMeta{}
+-	mi := &file_peer_proto_msgTypes[10]
++	mi := &file_peer_proto_msgTypes[11]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -1013,7 +1067,7 @@ func (x *PresenceMeta) String() string {
+ func (*PresenceMeta) ProtoMessage() {}
+ 
+ func (x *PresenceMeta) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[10]
++	mi := &file_peer_proto_msgTypes[11]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -1026,7 +1080,7 @@ func (x *PresenceMeta) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use PresenceMeta.ProtoReflect.Descriptor instead.
+ func (*PresenceMeta) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{10}
++	return file_peer_proto_rawDescGZIP(), []int{11}
+ }
+ 
+ func (x *PresenceMeta) GetSessionFormat() uint32 {
+@@ -1099,7 +1153,7 @@ type NodeMeta struct {
+ 
+ func (x *NodeMeta) Reset() {
+ 	*x = NodeMeta{}
+-	mi := &file_peer_proto_msgTypes[11]
++	mi := &file_peer_proto_msgTypes[12]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -1111,7 +1165,7 @@ func (x *NodeMeta) String() string {
+ func (*NodeMeta) ProtoMessage() {}
+ 
+ func (x *NodeMeta) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[11]
++	mi := &file_peer_proto_msgTypes[12]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -1124,7 +1178,7 @@ func (x *NodeMeta) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use NodeMeta.ProtoReflect.Descriptor instead.
+ func (*NodeMeta) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{11}
++	return file_peer_proto_rawDescGZIP(), []int{12}
+ }
+ 
+ func (x *NodeMeta) GetName() string {
+@@ -1206,7 +1260,7 @@ type BanValue struct {
+ 
+ func (x *BanValue) Reset() {
+ 	*x = BanValue{}
+-	mi := &file_peer_proto_msgTypes[12]
++	mi := &file_peer_proto_msgTypes[13]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -1218,7 +1272,7 @@ func (x *BanValue) String() string {
+ func (*BanValue) ProtoMessage() {}
+ 
+ func (x *BanValue) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[12]
++	mi := &file_peer_proto_msgTypes[13]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -1231,7 +1285,7 @@ func (x *BanValue) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use BanValue.ProtoReflect.Descriptor instead.
+ func (*BanValue) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{12}
++	return file_peer_proto_rawDescGZIP(), []int{13}
+ }
+ 
+ func (x *BanValue) GetValues() []string {
+@@ -1255,7 +1309,7 @@ type UntrackValue struct {
+ 
+ func (x *UntrackValue) Reset() {
+ 	*x = UntrackValue{}
+-	mi := &file_peer_proto_msgTypes[13]
++	mi := &file_peer_proto_msgTypes[14]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -1267,7 +1321,7 @@ func (x *UntrackValue) String() string {
+ func (*UntrackValue) ProtoMessage() {}
+ 
+ func (x *UntrackValue) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[13]
++	mi := &file_peer_proto_msgTypes[14]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -1280,7 +1334,7 @@ func (x *UntrackValue) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use UntrackValue.ProtoReflect.Descriptor instead.
+ func (*UntrackValue) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{13}
++	return file_peer_proto_rawDescGZIP(), []int{14}
+ }
+ 
+ func (x *UntrackValue) GetSessionID() string {
+@@ -1335,7 +1389,7 @@ type MatchBatch struct {
+ 
+ func (x *MatchBatch) Reset() {
+ 	*x = MatchBatch{}
+-	mi := &file_peer_proto_msgTypes[14]
++	mi := &file_peer_proto_msgTypes[15]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -1347,7 +1401,7 @@ func (x *MatchBatch) String() string {
+ func (*MatchBatch) ProtoMessage() {}
+ 
+ func (x *MatchBatch) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[14]
++	mi := &file_peer_proto_msgTypes[15]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -1360,7 +1414,7 @@ func (x *MatchBatch) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use MatchBatch.ProtoReflect.Descriptor instead.
+ func (*MatchBatch) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{14}
++	return file_peer_proto_rawDescGZIP(), []int{15}
+ }
+ 
+ func (x *MatchBatch) GetDocuments() [][]byte {
+@@ -1411,7 +1465,7 @@ type BinaryLog struct {
+ 
+ func (x *BinaryLog) Reset() {
+ 	*x = BinaryLog{}
+-	mi := &file_peer_proto_msgTypes[15]
++	mi := &file_peer_proto_msgTypes[16]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -1423,7 +1477,7 @@ func (x *BinaryLog) String() string {
+ func (*BinaryLog) ProtoMessage() {}
+ 
+ func (x *BinaryLog) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[15]
++	mi := &file_peer_proto_msgTypes[16]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -1436,7 +1490,7 @@ func (x *BinaryLog) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use BinaryLog.ProtoReflect.Descriptor instead.
+ func (*BinaryLog) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{15}
++	return file_peer_proto_rawDescGZIP(), []int{16}
+ }
+ 
+ func (x *BinaryLog) GetNode() string {
+@@ -1788,7 +1842,7 @@ type Point struct {
+ 
+ func (x *Point) Reset() {
+ 	*x = Point{}
+-	mi := &file_peer_proto_msgTypes[16]
++	mi := &file_peer_proto_msgTypes[17]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -1800,7 +1854,7 @@ func (x *Point) String() string {
+ func (*Point) ProtoMessage() {}
+ 
+ func (x *Point) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[16]
++	mi := &file_peer_proto_msgTypes[17]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -1813,7 +1867,7 @@ func (x *Point) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Point.ProtoReflect.Descriptor instead.
+ func (*Point) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{16}
++	return file_peer_proto_rawDescGZIP(), []int{17}
+ }
+ 
+ func (x *Point) GetPoint() map[string]uint64 {
+@@ -1832,7 +1886,7 @@ type CheckPoint struct {
+ 
+ func (x *CheckPoint) Reset() {
+ 	*x = CheckPoint{}
+-	mi := &file_peer_proto_msgTypes[17]
++	mi := &file_peer_proto_msgTypes[18]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -1844,7 +1898,7 @@ func (x *CheckPoint) String() string {
+ func (*CheckPoint) ProtoMessage() {}
+ 
+ func (x *CheckPoint) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[17]
++	mi := &file_peer_proto_msgTypes[18]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -1857,7 +1911,7 @@ func (x *CheckPoint) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use CheckPoint.ProtoReflect.Descriptor instead.
+ func (*CheckPoint) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{17}
++	return file_peer_proto_rawDescGZIP(), []int{18}
+ }
+ 
+ func (x *CheckPoint) GetValue() map[string]*Point {
+@@ -1879,7 +1933,7 @@ type MatchmakerPresence struct {
+ 
+ func (x *MatchmakerPresence) Reset() {
+ 	*x = MatchmakerPresence{}
+-	mi := &file_peer_proto_msgTypes[18]
++	mi := &file_peer_proto_msgTypes[19]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -1891,7 +1945,7 @@ func (x *MatchmakerPresence) String() string {
+ func (*MatchmakerPresence) ProtoMessage() {}
+ 
+ func (x *MatchmakerPresence) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[18]
++	mi := &file_peer_proto_msgTypes[19]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -1904,7 +1958,7 @@ func (x *MatchmakerPresence) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use MatchmakerPresence.ProtoReflect.Descriptor instead.
+ func (*MatchmakerPresence) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{18}
++	return file_peer_proto_rawDescGZIP(), []int{19}
+ }
+ 
+ func (x *MatchmakerPresence) GetUserId() string {
+@@ -1957,7 +2011,7 @@ type MatchmakerExtract struct {
+ 
+ func (x *MatchmakerExtract) Reset() {
+ 	*x = MatchmakerExtract{}
+-	mi := &file_peer_proto_msgTypes[19]
++	mi := &file_peer_proto_msgTypes[20]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -1969,7 +2023,7 @@ func (x *MatchmakerExtract) String() string {
+ func (*MatchmakerExtract) ProtoMessage() {}
+ 
+ func (x *MatchmakerExtract) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[19]
++	mi := &file_peer_proto_msgTypes[20]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -1982,7 +2036,7 @@ func (x *MatchmakerExtract) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use MatchmakerExtract.ProtoReflect.Descriptor instead.
+ func (*MatchmakerExtract) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{19}
++	return file_peer_proto_rawDescGZIP(), []int{20}
+ }
+ 
+ func (x *MatchmakerExtract) GetPresences() []*MatchmakerPresence {
+@@ -2096,7 +2150,7 @@ type MatchPresence struct {
+ 
+ func (x *MatchPresence) Reset() {
+ 	*x = MatchPresence{}
+-	mi := &file_peer_proto_msgTypes[20]
++	mi := &file_peer_proto_msgTypes[21]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -2108,7 +2162,7 @@ func (x *MatchPresence) String() string {
+ func (*MatchPresence) ProtoMessage() {}
+ 
+ func (x *MatchPresence) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[20]
++	mi := &file_peer_proto_msgTypes[21]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -2121,7 +2175,7 @@ func (x *MatchPresence) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use MatchPresence.ProtoReflect.Descriptor instead.
+ func (*MatchPresence) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{20}
++	return file_peer_proto_rawDescGZIP(), []int{21}
+ }
+ 
+ func (x *MatchPresence) GetUserId() string {
+@@ -2167,7 +2221,7 @@ type Party struct {
+ 
+ func (x *Party) Reset() {
+ 	*x = Party{}
+-	mi := &file_peer_proto_msgTypes[21]
++	mi := &file_peer_proto_msgTypes[22]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -2179,7 +2233,7 @@ func (x *Party) String() string {
+ func (*Party) ProtoMessage() {}
+ 
+ func (x *Party) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[21]
++	mi := &file_peer_proto_msgTypes[22]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -2192,7 +2246,7 @@ func (x *Party) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party.ProtoReflect.Descriptor instead.
+ func (*Party) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21}
++	return file_peer_proto_rawDescGZIP(), []int{22}
+ }
+ 
+ type Match struct {
+@@ -2203,7 +2257,7 @@ type Match struct {
+ 
+ func (x *Match) Reset() {
+ 	*x = Match{}
+-	mi := &file_peer_proto_msgTypes[22]
++	mi := &file_peer_proto_msgTypes[23]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -2215,7 +2269,7 @@ func (x *Match) String() string {
+ func (*Match) ProtoMessage() {}
+ 
+ func (x *Match) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[22]
++	mi := &file_peer_proto_msgTypes[23]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -2228,7 +2282,7 @@ func (x *Match) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Match.ProtoReflect.Descriptor instead.
+ func (*Match) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{22}
++	return file_peer_proto_rawDescGZIP(), []int{23}
+ }
+ 
+ type Leaderboard struct {
+@@ -2239,7 +2293,7 @@ type Leaderboard struct {
+ 
+ func (x *Leaderboard) Reset() {
+ 	*x = Leaderboard{}
+-	mi := &file_peer_proto_msgTypes[23]
++	mi := &file_peer_proto_msgTypes[24]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -2251,7 +2305,7 @@ func (x *Leaderboard) String() string {
+ func (*Leaderboard) ProtoMessage() {}
+ 
+ func (x *Leaderboard) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[23]
++	mi := &file_peer_proto_msgTypes[24]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -2264,7 +2318,7 @@ func (x *Leaderboard) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Leaderboard.ProtoReflect.Descriptor instead.
+ func (*Leaderboard) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{23}
++	return file_peer_proto_rawDescGZIP(), []int{24}
+ }
+ 
+ type Peer_Query struct {
+@@ -2276,7 +2330,7 @@ type Peer_Query struct {
+ 
+ func (x *Peer_Query) Reset() {
+ 	*x = Peer_Query{}
+-	mi := &file_peer_proto_msgTypes[24]
++	mi := &file_peer_proto_msgTypes[25]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -2288,7 +2342,7 @@ func (x *Peer_Query) String() string {
+ func (*Peer_Query) ProtoMessage() {}
+ 
+ func (x *Peer_Query) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[24]
++	mi := &file_peer_proto_msgTypes[25]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -2329,7 +2383,7 @@ type Peer_Request struct {
+ 
+ func (x *Peer_Request) Reset() {
+ 	*x = Peer_Request{}
+-	mi := &file_peer_proto_msgTypes[25]
++	mi := &file_peer_proto_msgTypes[26]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -2341,7 +2395,7 @@ func (x *Peer_Request) String() string {
+ func (*Peer_Request) ProtoMessage() {}
+ 
+ func (x *Peer_Request) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[25]
++	mi := &file_peer_proto_msgTypes[26]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -2452,7 +2506,7 @@ type Peer_ResponseWriter struct {
+ 
+ func (x *Peer_ResponseWriter) Reset() {
+ 	*x = Peer_ResponseWriter{}
+-	mi := &file_peer_proto_msgTypes[26]
++	mi := &file_peer_proto_msgTypes[27]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -2464,7 +2518,7 @@ func (x *Peer_ResponseWriter) String() string {
+ func (*Peer_ResponseWriter) ProtoMessage() {}
+ 
+ func (x *Peer_ResponseWriter) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[26]
++	mi := &file_peer_proto_msgTypes[27]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -2606,6 +2660,7 @@ type Peer_Envelope struct {
+ 	//	*Peer_Envelope_MatchSignalReply
+ 	//	*Peer_Envelope_MatchStateReply
+ 	//	*Peer_Envelope_NkEnvelope
++	//	*Peer_Envelope_StreamUserLeave
+ 	Payload       isPeer_Envelope_Payload `protobuf_oneof:"payload"`
+ 	unknownFields protoimpl.UnknownFields
+ 	sizeCache     protoimpl.SizeCache
+@@ -2613,7 +2668,7 @@ type Peer_Envelope struct {
+ 
+ func (x *Peer_Envelope) Reset() {
+ 	*x = Peer_Envelope{}
+-	mi := &file_peer_proto_msgTypes[27]
++	mi := &file_peer_proto_msgTypes[28]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -2625,7 +2680,7 @@ func (x *Peer_Envelope) String() string {
+ func (*Peer_Envelope) ProtoMessage() {}
+ 
+ func (x *Peer_Envelope) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[27]
++	mi := &file_peer_proto_msgTypes[28]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -2921,6 +2976,15 @@ func (x *Peer_Envelope) GetNkEnvelope() *rtapi.Envelope {
+ 	return nil
+ }
+ 
++func (x *Peer_Envelope) GetStreamUserLeave() *StreamUserLeave {
++	if x != nil {
++		if x, ok := x.Payload.(*Peer_Envelope_StreamUserLeave); ok {
++			return x.StreamUserLeave
++		}
++	}
++	return nil
++}
++
+ type isPeer_Envelope_Payload interface {
+ 	isPeer_Envelope_Payload()
+ }
+@@ -3037,6 +3101,11 @@ type Peer_Envelope_NkEnvelope struct {
+ 	NkEnvelope *rtapi.Envelope `protobuf:"bytes,31,opt,name=nkEnvelope,proto3,oneof"`
+ }
+ 
++type Peer_Envelope_StreamUserLeave struct {
++	// playwind L7（fork 号段 900+）：跨节点群组流驱逐，见 server/peer_group_evict.go
++	StreamUserLeave *StreamUserLeave `protobuf:"bytes,901,opt,name=streamUserLeave,proto3,oneof"`
++}
++
+ func (*Peer_Envelope_SingleSocket) isPeer_Envelope_Payload() {}
+ 
+ func (*Peer_Envelope_Disconnect) isPeer_Envelope_Payload() {}
+@@ -3093,6 +3162,8 @@ func (*Peer_Envelope_MatchStateReply) isPeer_Envelope_Payload() {}
+ 
+ func (*Peer_Envelope_NkEnvelope) isPeer_Envelope_Payload() {}
+ 
++func (*Peer_Envelope_StreamUserLeave) isPeer_Envelope_Payload() {}
++
+ type BinaryLog_PartyMatchmakerRemove struct {
+ 	state         protoimpl.MessageState `protogen:"open.v1"`
+ 	Ticket        []string               `protobuf:"bytes,1,rep,name=ticket,proto3" json:"ticket,omitempty"`
+@@ -3102,7 +3173,7 @@ type BinaryLog_PartyMatchmakerRemove struct {
+ 
+ func (x *BinaryLog_PartyMatchmakerRemove) Reset() {
+ 	*x = BinaryLog_PartyMatchmakerRemove{}
+-	mi := &file_peer_proto_msgTypes[35]
++	mi := &file_peer_proto_msgTypes[36]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3114,7 +3185,7 @@ func (x *BinaryLog_PartyMatchmakerRemove) String() string {
+ func (*BinaryLog_PartyMatchmakerRemove) ProtoMessage() {}
+ 
+ func (x *BinaryLog_PartyMatchmakerRemove) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[35]
++	mi := &file_peer_proto_msgTypes[36]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3127,7 +3198,7 @@ func (x *BinaryLog_PartyMatchmakerRemove) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use BinaryLog_PartyMatchmakerRemove.ProtoReflect.Descriptor instead.
+ func (*BinaryLog_PartyMatchmakerRemove) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{15, 0}
++	return file_peer_proto_rawDescGZIP(), []int{16, 0}
+ }
+ 
+ func (x *BinaryLog_PartyMatchmakerRemove) GetTicket() []string {
+@@ -3147,7 +3218,7 @@ type Party_JoinRequest struct {
+ 
+ func (x *Party_JoinRequest) Reset() {
+ 	*x = Party_JoinRequest{}
+-	mi := &file_peer_proto_msgTypes[40]
++	mi := &file_peer_proto_msgTypes[41]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3159,7 +3230,7 @@ func (x *Party_JoinRequest) String() string {
+ func (*Party_JoinRequest) ProtoMessage() {}
+ 
+ func (x *Party_JoinRequest) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[40]
++	mi := &file_peer_proto_msgTypes[41]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3172,7 +3243,7 @@ func (x *Party_JoinRequest) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_JoinRequest.ProtoReflect.Descriptor instead.
+ func (*Party_JoinRequest) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 0}
++	return file_peer_proto_rawDescGZIP(), []int{22, 0}
+ }
+ 
+ func (x *Party_JoinRequest) GetId() string {
+@@ -3201,7 +3272,7 @@ type Party_Promote struct {
+ 
+ func (x *Party_Promote) Reset() {
+ 	*x = Party_Promote{}
+-	mi := &file_peer_proto_msgTypes[41]
++	mi := &file_peer_proto_msgTypes[42]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3213,7 +3284,7 @@ func (x *Party_Promote) String() string {
+ func (*Party_Promote) ProtoMessage() {}
+ 
+ func (x *Party_Promote) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[41]
++	mi := &file_peer_proto_msgTypes[42]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3226,7 +3297,7 @@ func (x *Party_Promote) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_Promote.ProtoReflect.Descriptor instead.
+ func (*Party_Promote) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 1}
++	return file_peer_proto_rawDescGZIP(), []int{22, 1}
+ }
+ 
+ func (x *Party_Promote) GetId() string {
+@@ -3269,7 +3340,7 @@ type Party_Accept struct {
+ 
+ func (x *Party_Accept) Reset() {
+ 	*x = Party_Accept{}
+-	mi := &file_peer_proto_msgTypes[42]
++	mi := &file_peer_proto_msgTypes[43]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3281,7 +3352,7 @@ func (x *Party_Accept) String() string {
+ func (*Party_Accept) ProtoMessage() {}
+ 
+ func (x *Party_Accept) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[42]
++	mi := &file_peer_proto_msgTypes[43]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3294,7 +3365,7 @@ func (x *Party_Accept) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_Accept.ProtoReflect.Descriptor instead.
+ func (*Party_Accept) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 2}
++	return file_peer_proto_rawDescGZIP(), []int{22, 2}
+ }
+ 
+ func (x *Party_Accept) GetId() string {
+@@ -3337,7 +3408,7 @@ type Party_Remove struct {
+ 
+ func (x *Party_Remove) Reset() {
+ 	*x = Party_Remove{}
+-	mi := &file_peer_proto_msgTypes[43]
++	mi := &file_peer_proto_msgTypes[44]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3349,7 +3420,7 @@ func (x *Party_Remove) String() string {
+ func (*Party_Remove) ProtoMessage() {}
+ 
+ func (x *Party_Remove) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[43]
++	mi := &file_peer_proto_msgTypes[44]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3362,7 +3433,7 @@ func (x *Party_Remove) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_Remove.ProtoReflect.Descriptor instead.
+ func (*Party_Remove) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 3}
++	return file_peer_proto_rawDescGZIP(), []int{22, 3}
+ }
+ 
+ func (x *Party_Remove) GetId() string {
+@@ -3404,7 +3475,7 @@ type Party_Close struct {
+ 
+ func (x *Party_Close) Reset() {
+ 	*x = Party_Close{}
+-	mi := &file_peer_proto_msgTypes[44]
++	mi := &file_peer_proto_msgTypes[45]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3416,7 +3487,7 @@ func (x *Party_Close) String() string {
+ func (*Party_Close) ProtoMessage() {}
+ 
+ func (x *Party_Close) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[44]
++	mi := &file_peer_proto_msgTypes[45]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3429,7 +3500,7 @@ func (x *Party_Close) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_Close.ProtoReflect.Descriptor instead.
+ func (*Party_Close) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 4}
++	return file_peer_proto_rawDescGZIP(), []int{22, 4}
+ }
+ 
+ func (x *Party_Close) GetId() string {
+@@ -3464,7 +3535,7 @@ type Party_JoinRequestList struct {
+ 
+ func (x *Party_JoinRequestList) Reset() {
+ 	*x = Party_JoinRequestList{}
+-	mi := &file_peer_proto_msgTypes[45]
++	mi := &file_peer_proto_msgTypes[46]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3476,7 +3547,7 @@ func (x *Party_JoinRequestList) String() string {
+ func (*Party_JoinRequestList) ProtoMessage() {}
+ 
+ func (x *Party_JoinRequestList) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[45]
++	mi := &file_peer_proto_msgTypes[46]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3489,7 +3560,7 @@ func (x *Party_JoinRequestList) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_JoinRequestList.ProtoReflect.Descriptor instead.
+ func (*Party_JoinRequestList) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 5}
++	return file_peer_proto_rawDescGZIP(), []int{22, 5}
+ }
+ 
+ func (x *Party_JoinRequestList) GetId() string {
+@@ -3522,7 +3593,7 @@ type Party_JoinRequestListReply struct {
+ 
+ func (x *Party_JoinRequestListReply) Reset() {
+ 	*x = Party_JoinRequestListReply{}
+-	mi := &file_peer_proto_msgTypes[46]
++	mi := &file_peer_proto_msgTypes[47]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3534,7 +3605,7 @@ func (x *Party_JoinRequestListReply) String() string {
+ func (*Party_JoinRequestListReply) ProtoMessage() {}
+ 
+ func (x *Party_JoinRequestListReply) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[46]
++	mi := &file_peer_proto_msgTypes[47]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3547,7 +3618,7 @@ func (x *Party_JoinRequestListReply) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_JoinRequestListReply.ProtoReflect.Descriptor instead.
+ func (*Party_JoinRequestListReply) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 6}
++	return file_peer_proto_rawDescGZIP(), []int{22, 6}
+ }
+ 
+ func (x *Party_JoinRequestListReply) GetUserPresence() []*rtapi.UserPresence {
+@@ -3574,7 +3645,7 @@ type Party_MatchmakerAdd struct {
+ 
+ func (x *Party_MatchmakerAdd) Reset() {
+ 	*x = Party_MatchmakerAdd{}
+-	mi := &file_peer_proto_msgTypes[47]
++	mi := &file_peer_proto_msgTypes[48]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3586,7 +3657,7 @@ func (x *Party_MatchmakerAdd) String() string {
+ func (*Party_MatchmakerAdd) ProtoMessage() {}
+ 
+ func (x *Party_MatchmakerAdd) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[47]
++	mi := &file_peer_proto_msgTypes[48]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3599,7 +3670,7 @@ func (x *Party_MatchmakerAdd) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_MatchmakerAdd.ProtoReflect.Descriptor instead.
+ func (*Party_MatchmakerAdd) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 7}
++	return file_peer_proto_rawDescGZIP(), []int{22, 7}
+ }
+ 
+ func (x *Party_MatchmakerAdd) GetId() string {
+@@ -3675,7 +3746,7 @@ type Party_MatchmakerAddReply struct {
+ 
+ func (x *Party_MatchmakerAddReply) Reset() {
+ 	*x = Party_MatchmakerAddReply{}
+-	mi := &file_peer_proto_msgTypes[48]
++	mi := &file_peer_proto_msgTypes[49]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3687,7 +3758,7 @@ func (x *Party_MatchmakerAddReply) String() string {
+ func (*Party_MatchmakerAddReply) ProtoMessage() {}
+ 
+ func (x *Party_MatchmakerAddReply) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[48]
++	mi := &file_peer_proto_msgTypes[49]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3700,7 +3771,7 @@ func (x *Party_MatchmakerAddReply) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_MatchmakerAddReply.ProtoReflect.Descriptor instead.
+ func (*Party_MatchmakerAddReply) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 8}
++	return file_peer_proto_rawDescGZIP(), []int{22, 8}
+ }
+ 
+ func (x *Party_MatchmakerAddReply) GetTicket() string {
+@@ -3729,7 +3800,7 @@ type Party_MatchmakerRemove struct {
+ 
+ func (x *Party_MatchmakerRemove) Reset() {
+ 	*x = Party_MatchmakerRemove{}
+-	mi := &file_peer_proto_msgTypes[49]
++	mi := &file_peer_proto_msgTypes[50]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3741,7 +3812,7 @@ func (x *Party_MatchmakerRemove) String() string {
+ func (*Party_MatchmakerRemove) ProtoMessage() {}
+ 
+ func (x *Party_MatchmakerRemove) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[49]
++	mi := &file_peer_proto_msgTypes[50]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3754,7 +3825,7 @@ func (x *Party_MatchmakerRemove) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_MatchmakerRemove.ProtoReflect.Descriptor instead.
+ func (*Party_MatchmakerRemove) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 9}
++	return file_peer_proto_rawDescGZIP(), []int{22, 9}
+ }
+ 
+ func (x *Party_MatchmakerRemove) GetId() string {
+@@ -3798,7 +3869,7 @@ type Party_DataSend struct {
+ 
+ func (x *Party_DataSend) Reset() {
+ 	*x = Party_DataSend{}
+-	mi := &file_peer_proto_msgTypes[50]
++	mi := &file_peer_proto_msgTypes[51]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3810,7 +3881,7 @@ func (x *Party_DataSend) String() string {
+ func (*Party_DataSend) ProtoMessage() {}
+ 
+ func (x *Party_DataSend) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[50]
++	mi := &file_peer_proto_msgTypes[51]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3823,7 +3894,7 @@ func (x *Party_DataSend) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_DataSend.ProtoReflect.Descriptor instead.
+ func (*Party_DataSend) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 10}
++	return file_peer_proto_rawDescGZIP(), []int{22, 10}
+ }
+ 
+ func (x *Party_DataSend) GetId() string {
+@@ -3879,7 +3950,7 @@ type Party_IndexEntry struct {
+ 
+ func (x *Party_IndexEntry) Reset() {
+ 	*x = Party_IndexEntry{}
+-	mi := &file_peer_proto_msgTypes[51]
++	mi := &file_peer_proto_msgTypes[52]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -3891,7 +3962,7 @@ func (x *Party_IndexEntry) String() string {
+ func (*Party_IndexEntry) ProtoMessage() {}
+ 
+ func (x *Party_IndexEntry) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[51]
++	mi := &file_peer_proto_msgTypes[52]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -3904,7 +3975,7 @@ func (x *Party_IndexEntry) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Party_IndexEntry.ProtoReflect.Descriptor instead.
+ func (*Party_IndexEntry) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{21, 11}
++	return file_peer_proto_rawDescGZIP(), []int{22, 11}
+ }
+ 
+ func (x *Party_IndexEntry) GetId() string {
+@@ -3995,7 +4066,7 @@ type Match_JoinAttempt struct {
+ 
+ func (x *Match_JoinAttempt) Reset() {
+ 	*x = Match_JoinAttempt{}
+-	mi := &file_peer_proto_msgTypes[54]
++	mi := &file_peer_proto_msgTypes[55]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4007,7 +4078,7 @@ func (x *Match_JoinAttempt) String() string {
+ func (*Match_JoinAttempt) ProtoMessage() {}
+ 
+ func (x *Match_JoinAttempt) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[54]
++	mi := &file_peer_proto_msgTypes[55]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4020,7 +4091,7 @@ func (x *Match_JoinAttempt) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Match_JoinAttempt.ProtoReflect.Descriptor instead.
+ func (*Match_JoinAttempt) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{22, 0}
++	return file_peer_proto_rawDescGZIP(), []int{23, 0}
+ }
+ 
+ func (x *Match_JoinAttempt) GetId() string {
+@@ -4107,7 +4178,7 @@ type Match_JoinAttemptReply struct {
+ 
+ func (x *Match_JoinAttemptReply) Reset() {
+ 	*x = Match_JoinAttemptReply{}
+-	mi := &file_peer_proto_msgTypes[55]
++	mi := &file_peer_proto_msgTypes[56]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4119,7 +4190,7 @@ func (x *Match_JoinAttemptReply) String() string {
+ func (*Match_JoinAttemptReply) ProtoMessage() {}
+ 
+ func (x *Match_JoinAttemptReply) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[55]
++	mi := &file_peer_proto_msgTypes[56]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4132,7 +4203,7 @@ func (x *Match_JoinAttemptReply) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Match_JoinAttemptReply.ProtoReflect.Descriptor instead.
+ func (*Match_JoinAttemptReply) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{22, 1}
++	return file_peer_proto_rawDescGZIP(), []int{23, 1}
+ }
+ 
+ func (x *Match_JoinAttemptReply) GetFound() bool {
+@@ -4194,7 +4265,7 @@ type Match_SendData struct {
+ 
+ func (x *Match_SendData) Reset() {
+ 	*x = Match_SendData{}
+-	mi := &file_peer_proto_msgTypes[56]
++	mi := &file_peer_proto_msgTypes[57]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4206,7 +4277,7 @@ func (x *Match_SendData) String() string {
+ func (*Match_SendData) ProtoMessage() {}
+ 
+ func (x *Match_SendData) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[56]
++	mi := &file_peer_proto_msgTypes[57]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4219,7 +4290,7 @@ func (x *Match_SendData) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Match_SendData.ProtoReflect.Descriptor instead.
+ func (*Match_SendData) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{22, 2}
++	return file_peer_proto_rawDescGZIP(), []int{23, 2}
+ }
+ 
+ func (x *Match_SendData) GetId() string {
+@@ -4295,7 +4366,7 @@ type Match_Signal struct {
+ 
+ func (x *Match_Signal) Reset() {
+ 	*x = Match_Signal{}
+-	mi := &file_peer_proto_msgTypes[57]
++	mi := &file_peer_proto_msgTypes[58]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4307,7 +4378,7 @@ func (x *Match_Signal) String() string {
+ func (*Match_Signal) ProtoMessage() {}
+ 
+ func (x *Match_Signal) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[57]
++	mi := &file_peer_proto_msgTypes[58]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4320,7 +4391,7 @@ func (x *Match_Signal) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Match_Signal.ProtoReflect.Descriptor instead.
+ func (*Match_Signal) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{22, 3}
++	return file_peer_proto_rawDescGZIP(), []int{23, 3}
+ }
+ 
+ func (x *Match_Signal) GetId() string {
+@@ -4348,7 +4419,7 @@ type Match_State struct {
+ 
+ func (x *Match_State) Reset() {
+ 	*x = Match_State{}
+-	mi := &file_peer_proto_msgTypes[58]
++	mi := &file_peer_proto_msgTypes[59]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4360,7 +4431,7 @@ func (x *Match_State) String() string {
+ func (*Match_State) ProtoMessage() {}
+ 
+ func (x *Match_State) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[58]
++	mi := &file_peer_proto_msgTypes[59]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4373,7 +4444,7 @@ func (x *Match_State) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Match_State.ProtoReflect.Descriptor instead.
+ func (*Match_State) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{22, 4}
++	return file_peer_proto_rawDescGZIP(), []int{23, 4}
+ }
+ 
+ func (x *Match_State) GetUserPresence() []*rtapi.UserPresence {
+@@ -4414,7 +4485,7 @@ type Leaderboard_Create struct {
+ 
+ func (x *Leaderboard_Create) Reset() {
+ 	*x = Leaderboard_Create{}
+-	mi := &file_peer_proto_msgTypes[61]
++	mi := &file_peer_proto_msgTypes[62]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4426,7 +4497,7 @@ func (x *Leaderboard_Create) String() string {
+ func (*Leaderboard_Create) ProtoMessage() {}
+ 
+ func (x *Leaderboard_Create) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[61]
++	mi := &file_peer_proto_msgTypes[62]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4439,7 +4510,7 @@ func (x *Leaderboard_Create) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Leaderboard_Create.ProtoReflect.Descriptor instead.
+ func (*Leaderboard_Create) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{23, 0}
++	return file_peer_proto_rawDescGZIP(), []int{24, 0}
+ }
+ 
+ func (x *Leaderboard_Create) GetId() string {
+@@ -4531,7 +4602,7 @@ type Leaderboard_CreateTournament struct {
+ 
+ func (x *Leaderboard_CreateTournament) Reset() {
+ 	*x = Leaderboard_CreateTournament{}
+-	mi := &file_peer_proto_msgTypes[62]
++	mi := &file_peer_proto_msgTypes[63]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4543,7 +4614,7 @@ func (x *Leaderboard_CreateTournament) String() string {
+ func (*Leaderboard_CreateTournament) ProtoMessage() {}
+ 
+ func (x *Leaderboard_CreateTournament) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[62]
++	mi := &file_peer_proto_msgTypes[63]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4556,7 +4627,7 @@ func (x *Leaderboard_CreateTournament) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Leaderboard_CreateTournament.ProtoReflect.Descriptor instead.
+ func (*Leaderboard_CreateTournament) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{23, 1}
++	return file_peer_proto_rawDescGZIP(), []int{24, 1}
+ }
+ 
+ func (x *Leaderboard_CreateTournament) GetId() string {
+@@ -4693,7 +4764,7 @@ type Leaderboard_Rank struct {
+ 
+ func (x *Leaderboard_Rank) Reset() {
+ 	*x = Leaderboard_Rank{}
+-	mi := &file_peer_proto_msgTypes[63]
++	mi := &file_peer_proto_msgTypes[64]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4705,7 +4776,7 @@ func (x *Leaderboard_Rank) String() string {
+ func (*Leaderboard_Rank) ProtoMessage() {}
+ 
+ func (x *Leaderboard_Rank) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[63]
++	mi := &file_peer_proto_msgTypes[64]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4718,7 +4789,7 @@ func (x *Leaderboard_Rank) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Leaderboard_Rank.ProtoReflect.Descriptor instead.
+ func (*Leaderboard_Rank) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{23, 2}
++	return file_peer_proto_rawDescGZIP(), []int{24, 2}
+ }
+ 
+ type Leaderboard_Rank_Insert struct {
+@@ -4737,7 +4808,7 @@ type Leaderboard_Rank_Insert struct {
+ 
+ func (x *Leaderboard_Rank_Insert) Reset() {
+ 	*x = Leaderboard_Rank_Insert{}
+-	mi := &file_peer_proto_msgTypes[64]
++	mi := &file_peer_proto_msgTypes[65]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4749,7 +4820,7 @@ func (x *Leaderboard_Rank_Insert) String() string {
+ func (*Leaderboard_Rank_Insert) ProtoMessage() {}
+ 
+ func (x *Leaderboard_Rank_Insert) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[64]
++	mi := &file_peer_proto_msgTypes[65]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4762,7 +4833,7 @@ func (x *Leaderboard_Rank_Insert) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Leaderboard_Rank_Insert.ProtoReflect.Descriptor instead.
+ func (*Leaderboard_Rank_Insert) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{23, 2, 0}
++	return file_peer_proto_rawDescGZIP(), []int{24, 2, 0}
+ }
+ 
+ func (x *Leaderboard_Rank_Insert) GetLeaderboardId() string {
+@@ -4832,7 +4903,7 @@ type Leaderboard_Rank_Item struct {
+ 
+ func (x *Leaderboard_Rank_Item) Reset() {
+ 	*x = Leaderboard_Rank_Item{}
+-	mi := &file_peer_proto_msgTypes[65]
++	mi := &file_peer_proto_msgTypes[66]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4844,7 +4915,7 @@ func (x *Leaderboard_Rank_Item) String() string {
+ func (*Leaderboard_Rank_Item) ProtoMessage() {}
+ 
+ func (x *Leaderboard_Rank_Item) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[65]
++	mi := &file_peer_proto_msgTypes[66]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4857,7 +4928,7 @@ func (x *Leaderboard_Rank_Item) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Leaderboard_Rank_Item.ProtoReflect.Descriptor instead.
+ func (*Leaderboard_Rank_Item) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{23, 2, 1}
++	return file_peer_proto_rawDescGZIP(), []int{24, 2, 1}
+ }
+ 
+ func (x *Leaderboard_Rank_Item) GetLeaderboardId() string {
+@@ -4890,7 +4961,7 @@ type Leaderboard_Rank_Delete struct {
+ 
+ func (x *Leaderboard_Rank_Delete) Reset() {
+ 	*x = Leaderboard_Rank_Delete{}
+-	mi := &file_peer_proto_msgTypes[66]
++	mi := &file_peer_proto_msgTypes[67]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4902,7 +4973,7 @@ func (x *Leaderboard_Rank_Delete) String() string {
+ func (*Leaderboard_Rank_Delete) ProtoMessage() {}
+ 
+ func (x *Leaderboard_Rank_Delete) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[66]
++	mi := &file_peer_proto_msgTypes[67]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4915,7 +4986,7 @@ func (x *Leaderboard_Rank_Delete) ProtoReflect() protoreflect.Message {
+ 
+ // Deprecated: Use Leaderboard_Rank_Delete.ProtoReflect.Descriptor instead.
+ func (*Leaderboard_Rank_Delete) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{23, 2, 2}
++	return file_peer_proto_rawDescGZIP(), []int{24, 2, 2}
+ }
+ 
+ func (x *Leaderboard_Rank_Delete) GetData() []*Leaderboard_Rank_Item {
+@@ -4934,7 +5005,7 @@ type Leaderboard_Rank_DeleteLeaderboard struct {
+ 
+ func (x *Leaderboard_Rank_DeleteLeaderboard) Reset() {
+ 	*x = Leaderboard_Rank_DeleteLeaderboard{}
+-	mi := &file_peer_proto_msgTypes[67]
++	mi := &file_peer_proto_msgTypes[68]
+ 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 	ms.StoreMessageInfo(mi)
+ }
+@@ -4946,7 +5017,7 @@ func (x *Leaderboard_Rank_DeleteLeaderboard) String() string {
+ func (*Leaderboard_Rank_DeleteLeaderboard) ProtoMessage() {}
+ 
+ func (x *Leaderboard_Rank_DeleteLeaderboard) ProtoReflect() protoreflect.Message {
+-	mi := &file_peer_proto_msgTypes[67]
++	mi := &file_peer_proto_msgTypes[68]
+ 	if x != nil {
+ 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+ 		if ms.LoadMessageInfo() == nil {
+@@ -4959,7 +5030,7 @@ func (x *Leaderboard_Rank_DeleteLeaderboard) ProtoReflect() protoreflect.Message
+ 
+ // Deprecated: Use Leaderboard_Rank_DeleteLeaderboard.ProtoReflect.Descriptor instead.
+ func (*Leaderboard_Rank_DeleteLeaderboard) Descriptor() ([]byte, []int) {
+-	return file_peer_proto_rawDescGZIP(), []int{23, 2, 3}
++	return file_peer_proto_rawDescGZIP(), []int{24, 2, 3}
+ }
+ 
+ func (x *Leaderboard_Rank_DeleteLeaderboard) GetData() []*Leaderboard_Rank_Item {
+@@ -4974,7 +5045,7 @@ var File_peer_proto protoreflect.FileDescriptor
+ const file_peer_proto_rawDesc = "" +
+ 	"\n" +
+ 	"\n" +
+-	"peer.proto\x12\vnakama.peer\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1egoogle/protobuf/wrappers.proto\x1a\rapi/api.proto\x1a\x11api/api_any.proto\x1a\x14rtapi/realtime.proto\"\x95\x18\n" +
++	"peer.proto\x12\vnakama.peer\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1egoogle/protobuf/wrappers.proto\x1a\rapi/api.proto\x1a\x11api/api_any.proto\x1a\x14rtapi/realtime.proto\"\xe0\x18\n" +
+ 	"\x04Peer\x1a\x1d\n" +
+ 	"\x05Query\x12\x14\n" +
+ 	"\x05value\x18\x01 \x03(\tR\x05value\x1a\x8f\x04\n" +
+@@ -5012,7 +5083,7 @@ const file_peer_proto_rawDesc = "" +
+ 	"\fContextEntry\x12\x10\n" +
+ 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+ 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\t\n" +
+-	"\apayload\x1a\xc3\x0f\n" +
++	"\apayload\x1a\x8e\x10\n" +
+ 	"\bEnvelope\x12\x10\n" +
+ 	"\x03cid\x18\x01 \x01(\tR\x03cid\x12A\n" +
+ 	"\acontext\x18\x02 \x03(\v2'.nakama.peer.Peer.Envelope.ContextEntryR\acontext\x126\n" +
+@@ -5053,11 +5124,15 @@ const file_peer_proto_rawDesc = "" +
+ 	"\x0fmatchStateReply\x18\x1e \x01(\v2\x18.nakama.peer.Match.StateH\x00R\x0fmatchStateReply\x12;\n" +
+ 	"\n" +
+ 	"nkEnvelope\x18\x1f \x01(\v2\x19.nakama.realtime.EnvelopeH\x00R\n" +
+-	"nkEnvelope\x1a:\n" +
++	"nkEnvelope\x12I\n" +
++	"\x0fstreamUserLeave\x18\x85\a \x01(\v2\x1c.nakama.peer.StreamUserLeaveH\x00R\x0fstreamUserLeave\x1a:\n" +
+ 	"\fContextEntry\x12\x10\n" +
+ 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+ 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\t\n" +
+-	"\apayload\"\xda\x01\n" +
++	"\apayload\"_\n" +
++	"\x0fStreamUserLeave\x123\n" +
++	"\x06stream\x18\x01 \x01(\v2\x1b.nakama.peer.PresenceStreamR\x06stream\x12\x17\n" +
++	"\auser_id\x18\x02 \x01(\tR\x06userId\"\xda\x01\n" +
+ 	"\vRecipienter\x125\n" +
+ 	"\x06action\x18\x01 \x01(\x0e2\x1d.nakama.peer.Recipienter.RoleR\x06action\x12\x16\n" +
+ 	"\x05token\x18\x02 \x01(\tH\x00R\x05token\x125\n" +
+@@ -5455,186 +5530,189 @@ func file_peer_proto_rawDescGZIP() []byte {
+ }
+ 
+ var file_peer_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+-var file_peer_proto_msgTypes = make([]protoimpl.MessageInfo, 68)
++var file_peer_proto_msgTypes = make([]protoimpl.MessageInfo, 69)
+ var file_peer_proto_goTypes = []any{
+ 	(Recipienter_Role)(0),                   // 0: nakama.peer.Recipienter.Role
+ 	(NodeMeta_Status)(0),                    // 1: nakama.peer.NodeMeta.Status
+ 	(NodeMeta_Balancer)(0),                  // 2: nakama.peer.NodeMeta.Balancer
+ 	(*Peer)(nil),                            // 3: nakama.peer.Peer
+-	(*Recipienter)(nil),                     // 4: nakama.peer.Recipienter
+-	(*Frame)(nil),                           // 5: nakama.peer.Frame
+-	(*Disconnect)(nil),                      // 6: nakama.peer.Disconnect
+-	(*State)(nil),                           // 7: nakama.peer.State
+-	(*StateNode)(nil),                       // 8: nakama.peer.StateNode
+-	(*Status)(nil),                          // 9: nakama.peer.Status
+-	(*PresenceID)(nil),                      // 10: nakama.peer.PresenceID
+-	(*Presence)(nil),                        // 11: nakama.peer.Presence
+-	(*PresenceStream)(nil),                  // 12: nakama.peer.PresenceStream
+-	(*PresenceMeta)(nil),                    // 13: nakama.peer.PresenceMeta
+-	(*NodeMeta)(nil),                        // 14: nakama.peer.NodeMeta
+-	(*BanValue)(nil),                        // 15: nakama.peer.BanValue
+-	(*UntrackValue)(nil),                    // 16: nakama.peer.UntrackValue
+-	(*MatchBatch)(nil),                      // 17: nakama.peer.MatchBatch
+-	(*BinaryLog)(nil),                       // 18: nakama.peer.BinaryLog
+-	(*Point)(nil),                           // 19: nakama.peer.Point
+-	(*CheckPoint)(nil),                      // 20: nakama.peer.CheckPoint
+-	(*MatchmakerPresence)(nil),              // 21: nakama.peer.MatchmakerPresence
+-	(*MatchmakerExtract)(nil),               // 22: nakama.peer.MatchmakerExtract
+-	(*MatchPresence)(nil),                   // 23: nakama.peer.MatchPresence
+-	(*Party)(nil),                           // 24: nakama.peer.Party
+-	(*Match)(nil),                           // 25: nakama.peer.Match
+-	(*Leaderboard)(nil),                     // 26: nakama.peer.Leaderboard
+-	(*Peer_Query)(nil),                      // 27: nakama.peer.Peer.Query
+-	(*Peer_Request)(nil),                    // 28: nakama.peer.Peer.Request
+-	(*Peer_ResponseWriter)(nil),             // 29: nakama.peer.Peer.ResponseWriter
+-	(*Peer_Envelope)(nil),                   // 30: nakama.peer.Peer.Envelope
+-	nil,                                     // 31: nakama.peer.Peer.Request.HeaderEntry
+-	nil,                                     // 32: nakama.peer.Peer.Request.QueryEntry
+-	nil,                                     // 33: nakama.peer.Peer.Request.ContextEntry
+-	nil,                                     // 34: nakama.peer.Peer.ResponseWriter.HeaderEntry
+-	nil,                                     // 35: nakama.peer.Peer.ResponseWriter.ContextEntry
+-	nil,                                     // 36: nakama.peer.Peer.Envelope.ContextEntry
+-	nil,                                     // 37: nakama.peer.NodeMeta.VarsEntry
+-	(*BinaryLog_PartyMatchmakerRemove)(nil), // 38: nakama.peer.BinaryLog.PartyMatchmakerRemove
+-	nil,                                     // 39: nakama.peer.Point.PointEntry
+-	nil,                                     // 40: nakama.peer.CheckPoint.ValueEntry
+-	nil,                                     // 41: nakama.peer.MatchmakerExtract.StringPropertiesEntry
+-	nil,                                     // 42: nakama.peer.MatchmakerExtract.NumericPropertiesEntry
+-	(*Party_JoinRequest)(nil),               // 43: nakama.peer.Party.JoinRequest
+-	(*Party_Promote)(nil),                   // 44: nakama.peer.Party.Promote
+-	(*Party_Accept)(nil),                    // 45: nakama.peer.Party.Accept
+-	(*Party_Remove)(nil),                    // 46: nakama.peer.Party.Remove
+-	(*Party_Close)(nil),                     // 47: nakama.peer.Party.Close
+-	(*Party_JoinRequestList)(nil),           // 48: nakama.peer.Party.JoinRequestList
+-	(*Party_JoinRequestListReply)(nil),      // 49: nakama.peer.Party.JoinRequestListReply
+-	(*Party_MatchmakerAdd)(nil),             // 50: nakama.peer.Party.MatchmakerAdd
+-	(*Party_MatchmakerAddReply)(nil),        // 51: nakama.peer.Party.MatchmakerAddReply
+-	(*Party_MatchmakerRemove)(nil),          // 52: nakama.peer.Party.MatchmakerRemove
+-	(*Party_DataSend)(nil),                  // 53: nakama.peer.Party.DataSend
+-	(*Party_IndexEntry)(nil),                // 54: nakama.peer.Party.IndexEntry
+-	nil,                                     // 55: nakama.peer.Party.MatchmakerAdd.StringPropertiesEntry
+-	nil,                                     // 56: nakama.peer.Party.MatchmakerAdd.NumericPropertiesEntry
+-	(*Match_JoinAttempt)(nil),               // 57: nakama.peer.Match.JoinAttempt
+-	(*Match_JoinAttemptReply)(nil),          // 58: nakama.peer.Match.JoinAttemptReply
+-	(*Match_SendData)(nil),                  // 59: nakama.peer.Match.SendData
+-	(*Match_Signal)(nil),                    // 60: nakama.peer.Match.Signal
+-	(*Match_State)(nil),                     // 61: nakama.peer.Match.State
+-	nil,                                     // 62: nakama.peer.Match.JoinAttempt.VarsEntry
+-	nil,                                     // 63: nakama.peer.Match.JoinAttempt.MetadataEntry
+-	(*Leaderboard_Create)(nil),              // 64: nakama.peer.Leaderboard.Create
+-	(*Leaderboard_CreateTournament)(nil),    // 65: nakama.peer.Leaderboard.CreateTournament
+-	(*Leaderboard_Rank)(nil),                // 66: nakama.peer.Leaderboard.Rank
+-	(*Leaderboard_Rank_Insert)(nil),         // 67: nakama.peer.Leaderboard.Rank.Insert
+-	(*Leaderboard_Rank_Item)(nil),           // 68: nakama.peer.Leaderboard.Rank.Item
+-	(*Leaderboard_Rank_Delete)(nil),         // 69: nakama.peer.Leaderboard.Rank.Delete
+-	(*Leaderboard_Rank_DeleteLeaderboard)(nil), // 70: nakama.peer.Leaderboard.Rank.DeleteLeaderboard
+-	(*timestamppb.Timestamp)(nil),              // 71: google.protobuf.Timestamp
+-	(*api.AnyRequest)(nil),                     // 72: nakama.api.AnyRequest
+-	(*rtapi.Notifications)(nil),                // 73: nakama.realtime.Notifications
+-	(*api.Match)(nil),                          // 74: nakama.api.Match
+-	(*rtapi.Error)(nil),                        // 75: nakama.realtime.Error
+-	(*rtapi.Envelope)(nil),                     // 76: nakama.realtime.Envelope
+-	(*rtapi.UserPresence)(nil),                 // 77: nakama.realtime.UserPresence
++	(*StreamUserLeave)(nil),                 // 4: nakama.peer.StreamUserLeave
++	(*Recipienter)(nil),                     // 5: nakama.peer.Recipienter
++	(*Frame)(nil),                           // 6: nakama.peer.Frame
++	(*Disconnect)(nil),                      // 7: nakama.peer.Disconnect
++	(*State)(nil),                           // 8: nakama.peer.State
++	(*StateNode)(nil),                       // 9: nakama.peer.StateNode
++	(*Status)(nil),                          // 10: nakama.peer.Status
++	(*PresenceID)(nil),                      // 11: nakama.peer.PresenceID
++	(*Presence)(nil),                        // 12: nakama.peer.Presence
++	(*PresenceStream)(nil),                  // 13: nakama.peer.PresenceStream
++	(*PresenceMeta)(nil),                    // 14: nakama.peer.PresenceMeta
++	(*NodeMeta)(nil),                        // 15: nakama.peer.NodeMeta
++	(*BanValue)(nil),                        // 16: nakama.peer.BanValue
++	(*UntrackValue)(nil),                    // 17: nakama.peer.UntrackValue
++	(*MatchBatch)(nil),                      // 18: nakama.peer.MatchBatch
++	(*BinaryLog)(nil),                       // 19: nakama.peer.BinaryLog
++	(*Point)(nil),                           // 20: nakama.peer.Point
++	(*CheckPoint)(nil),                      // 21: nakama.peer.CheckPoint
++	(*MatchmakerPresence)(nil),              // 22: nakama.peer.MatchmakerPresence
++	(*MatchmakerExtract)(nil),               // 23: nakama.peer.MatchmakerExtract
++	(*MatchPresence)(nil),                   // 24: nakama.peer.MatchPresence
++	(*Party)(nil),                           // 25: nakama.peer.Party
++	(*Match)(nil),                           // 26: nakama.peer.Match
++	(*Leaderboard)(nil),                     // 27: nakama.peer.Leaderboard
++	(*Peer_Query)(nil),                      // 28: nakama.peer.Peer.Query
++	(*Peer_Request)(nil),                    // 29: nakama.peer.Peer.Request
++	(*Peer_ResponseWriter)(nil),             // 30: nakama.peer.Peer.ResponseWriter
++	(*Peer_Envelope)(nil),                   // 31: nakama.peer.Peer.Envelope
++	nil,                                     // 32: nakama.peer.Peer.Request.HeaderEntry
++	nil,                                     // 33: nakama.peer.Peer.Request.QueryEntry
++	nil,                                     // 34: nakama.peer.Peer.Request.ContextEntry
++	nil,                                     // 35: nakama.peer.Peer.ResponseWriter.HeaderEntry
++	nil,                                     // 36: nakama.peer.Peer.ResponseWriter.ContextEntry
++	nil,                                     // 37: nakama.peer.Peer.Envelope.ContextEntry
++	nil,                                     // 38: nakama.peer.NodeMeta.VarsEntry
++	(*BinaryLog_PartyMatchmakerRemove)(nil), // 39: nakama.peer.BinaryLog.PartyMatchmakerRemove
++	nil,                                     // 40: nakama.peer.Point.PointEntry
++	nil,                                     // 41: nakama.peer.CheckPoint.ValueEntry
++	nil,                                     // 42: nakama.peer.MatchmakerExtract.StringPropertiesEntry
++	nil,                                     // 43: nakama.peer.MatchmakerExtract.NumericPropertiesEntry
++	(*Party_JoinRequest)(nil),               // 44: nakama.peer.Party.JoinRequest
++	(*Party_Promote)(nil),                   // 45: nakama.peer.Party.Promote
++	(*Party_Accept)(nil),                    // 46: nakama.peer.Party.Accept
++	(*Party_Remove)(nil),                    // 47: nakama.peer.Party.Remove
++	(*Party_Close)(nil),                     // 48: nakama.peer.Party.Close
++	(*Party_JoinRequestList)(nil),           // 49: nakama.peer.Party.JoinRequestList
++	(*Party_JoinRequestListReply)(nil),      // 50: nakama.peer.Party.JoinRequestListReply
++	(*Party_MatchmakerAdd)(nil),             // 51: nakama.peer.Party.MatchmakerAdd
++	(*Party_MatchmakerAddReply)(nil),        // 52: nakama.peer.Party.MatchmakerAddReply
++	(*Party_MatchmakerRemove)(nil),          // 53: nakama.peer.Party.MatchmakerRemove
++	(*Party_DataSend)(nil),                  // 54: nakama.peer.Party.DataSend
++	(*Party_IndexEntry)(nil),                // 55: nakama.peer.Party.IndexEntry
++	nil,                                     // 56: nakama.peer.Party.MatchmakerAdd.StringPropertiesEntry
++	nil,                                     // 57: nakama.peer.Party.MatchmakerAdd.NumericPropertiesEntry
++	(*Match_JoinAttempt)(nil),               // 58: nakama.peer.Match.JoinAttempt
++	(*Match_JoinAttemptReply)(nil),          // 59: nakama.peer.Match.JoinAttemptReply
++	(*Match_SendData)(nil),                  // 60: nakama.peer.Match.SendData
++	(*Match_Signal)(nil),                    // 61: nakama.peer.Match.Signal
++	(*Match_State)(nil),                     // 62: nakama.peer.Match.State
++	nil,                                     // 63: nakama.peer.Match.JoinAttempt.VarsEntry
++	nil,                                     // 64: nakama.peer.Match.JoinAttempt.MetadataEntry
++	(*Leaderboard_Create)(nil),              // 65: nakama.peer.Leaderboard.Create
++	(*Leaderboard_CreateTournament)(nil),    // 66: nakama.peer.Leaderboard.CreateTournament
++	(*Leaderboard_Rank)(nil),                // 67: nakama.peer.Leaderboard.Rank
++	(*Leaderboard_Rank_Insert)(nil),         // 68: nakama.peer.Leaderboard.Rank.Insert
++	(*Leaderboard_Rank_Item)(nil),           // 69: nakama.peer.Leaderboard.Rank.Item
++	(*Leaderboard_Rank_Delete)(nil),         // 70: nakama.peer.Leaderboard.Rank.Delete
++	(*Leaderboard_Rank_DeleteLeaderboard)(nil), // 71: nakama.peer.Leaderboard.Rank.DeleteLeaderboard
++	(*timestamppb.Timestamp)(nil),              // 72: google.protobuf.Timestamp
++	(*api.AnyRequest)(nil),                     // 73: nakama.api.AnyRequest
++	(*rtapi.Notifications)(nil),                // 74: nakama.realtime.Notifications
++	(*api.Match)(nil),                          // 75: nakama.api.Match
++	(*rtapi.Error)(nil),                        // 76: nakama.realtime.Error
++	(*rtapi.Envelope)(nil),                     // 77: nakama.realtime.Envelope
++	(*rtapi.UserPresence)(nil),                 // 78: nakama.realtime.UserPresence
+ }
+ var file_peer_proto_depIdxs = []int32{
+-	0,  // 0: nakama.peer.Recipienter.action:type_name -> nakama.peer.Recipienter.Role
+-	12, // 1: nakama.peer.Recipienter.stream:type_name -> nakama.peer.PresenceStream
+-	71, // 2: nakama.peer.Frame.timestamp:type_name -> google.protobuf.Timestamp
+-	30, // 3: nakama.peer.Frame.envelope:type_name -> nakama.peer.Peer.Envelope
+-	18, // 4: nakama.peer.Frame.binaryLog:type_name -> nakama.peer.BinaryLog
+-	9,  // 5: nakama.peer.Frame.status:type_name -> nakama.peer.Status
+-	72, // 6: nakama.peer.Frame.event:type_name -> nakama.api.AnyRequest
+-	8,  // 7: nakama.peer.State.nodes:type_name -> nakama.peer.StateNode
+-	11, // 8: nakama.peer.StateNode.Presences:type_name -> nakama.peer.Presence
+-	22, // 9: nakama.peer.StateNode.matchmaker:type_name -> nakama.peer.MatchmakerExtract
+-	54, // 10: nakama.peer.StateNode.partyIndexEntry:type_name -> nakama.peer.Party.IndexEntry
+-	71, // 11: nakama.peer.Status.create_time:type_name -> google.protobuf.Timestamp
+-	12, // 12: nakama.peer.Presence.stream:type_name -> nakama.peer.PresenceStream
+-	13, // 13: nakama.peer.Presence.meta:type_name -> nakama.peer.PresenceMeta
+-	37, // 14: nakama.peer.NodeMeta.vars:type_name -> nakama.peer.NodeMeta.VarsEntry
+-	1,  // 15: nakama.peer.NodeMeta.status:type_name -> nakama.peer.NodeMeta.Status
+-	2,  // 16: nakama.peer.NodeMeta.balancer:type_name -> nakama.peer.NodeMeta.Balancer
+-	12, // 17: nakama.peer.UntrackValue.stream:type_name -> nakama.peer.PresenceStream
+-	12, // 18: nakama.peer.UntrackValue.skip:type_name -> nakama.peer.PresenceStream
+-	11, // 19: nakama.peer.BinaryLog.track:type_name -> nakama.peer.Presence
+-	16, // 20: nakama.peer.BinaryLog.untrack:type_name -> nakama.peer.UntrackValue
+-	15, // 21: nakama.peer.BinaryLog.ban:type_name -> nakama.peer.BanValue
+-	11, // 22: nakama.peer.BinaryLog.updateTrack:type_name -> nakama.peer.Presence
+-	22, // 23: nakama.peer.BinaryLog.matchmakerAdd:type_name -> nakama.peer.MatchmakerExtract
+-	22, // 24: nakama.peer.BinaryLog.matchmakerRemoveSession:type_name -> nakama.peer.MatchmakerExtract
+-	22, // 25: nakama.peer.BinaryLog.matchmakerRemoveSessionAll:type_name -> nakama.peer.MatchmakerExtract
+-	22, // 26: nakama.peer.BinaryLog.matchmakerRemoveParty:type_name -> nakama.peer.MatchmakerExtract
+-	22, // 27: nakama.peer.BinaryLog.matchmakerRemovePartyAll:type_name -> nakama.peer.MatchmakerExtract
+-	22, // 28: nakama.peer.BinaryLog.matchmakerRemoveAll:type_name -> nakama.peer.MatchmakerExtract
+-	38, // 29: nakama.peer.BinaryLog.matchmakerRemove:type_name -> nakama.peer.BinaryLog.PartyMatchmakerRemove
+-	54, // 30: nakama.peer.BinaryLog.partyCreate:type_name -> nakama.peer.Party.IndexEntry
+-	64, // 31: nakama.peer.BinaryLog.leaderboardCreate:type_name -> nakama.peer.Leaderboard.Create
+-	64, // 32: nakama.peer.BinaryLog.leaderboardInsert:type_name -> nakama.peer.Leaderboard.Create
+-	65, // 33: nakama.peer.BinaryLog.leaderboardCreateTournament:type_name -> nakama.peer.Leaderboard.CreateTournament
+-	65, // 34: nakama.peer.BinaryLog.leaderboardInsertTournament:type_name -> nakama.peer.Leaderboard.CreateTournament
+-	67, // 35: nakama.peer.BinaryLog.leaderboardRankCreate:type_name -> nakama.peer.Leaderboard.Rank.Insert
+-	69, // 36: nakama.peer.BinaryLog.leaderboardRankDelete:type_name -> nakama.peer.Leaderboard.Rank.Delete
+-	70, // 37: nakama.peer.BinaryLog.leaderboardRankDeleteLeaderboard:type_name -> nakama.peer.Leaderboard.Rank.DeleteLeaderboard
+-	39, // 38: nakama.peer.Point.point:type_name -> nakama.peer.Point.PointEntry
+-	40, // 39: nakama.peer.CheckPoint.value:type_name -> nakama.peer.CheckPoint.ValueEntry
+-	21, // 40: nakama.peer.MatchmakerExtract.presences:type_name -> nakama.peer.MatchmakerPresence
+-	41, // 41: nakama.peer.MatchmakerExtract.stringProperties:type_name -> nakama.peer.MatchmakerExtract.StringPropertiesEntry
+-	42, // 42: nakama.peer.MatchmakerExtract.numericProperties:type_name -> nakama.peer.MatchmakerExtract.NumericPropertiesEntry
+-	31, // 43: nakama.peer.Peer.Request.header:type_name -> nakama.peer.Peer.Request.HeaderEntry
+-	32, // 44: nakama.peer.Peer.Request.query:type_name -> nakama.peer.Peer.Request.QueryEntry
+-	33, // 45: nakama.peer.Peer.Request.context:type_name -> nakama.peer.Peer.Request.ContextEntry
+-	34, // 46: nakama.peer.Peer.ResponseWriter.header:type_name -> nakama.peer.Peer.ResponseWriter.HeaderEntry
+-	35, // 47: nakama.peer.Peer.ResponseWriter.context:type_name -> nakama.peer.Peer.ResponseWriter.ContextEntry
+-	4,  // 48: nakama.peer.Peer.ResponseWriter.recipient:type_name -> nakama.peer.Recipienter
+-	73, // 49: nakama.peer.Peer.ResponseWriter.notifications:type_name -> nakama.realtime.Notifications
+-	36, // 50: nakama.peer.Peer.Envelope.context:type_name -> nakama.peer.Peer.Envelope.ContextEntry
+-	4,  // 51: nakama.peer.Peer.Envelope.recipient:type_name -> nakama.peer.Recipienter
+-	6,  // 52: nakama.peer.Peer.Envelope.disconnect:type_name -> nakama.peer.Disconnect
+-	43, // 53: nakama.peer.Peer.Envelope.partyJoinRequest:type_name -> nakama.peer.Party.JoinRequest
+-	44, // 54: nakama.peer.Peer.Envelope.partyPromote:type_name -> nakama.peer.Party.Promote
+-	45, // 55: nakama.peer.Peer.Envelope.partyAccept:type_name -> nakama.peer.Party.Accept
+-	46, // 56: nakama.peer.Peer.Envelope.partyRemove:type_name -> nakama.peer.Party.Remove
+-	47, // 57: nakama.peer.Peer.Envelope.partyClose:type_name -> nakama.peer.Party.Close
+-	48, // 58: nakama.peer.Peer.Envelope.partyJoinRequestList:type_name -> nakama.peer.Party.JoinRequestList
+-	49, // 59: nakama.peer.Peer.Envelope.partyJoinRequestListReply:type_name -> nakama.peer.Party.JoinRequestListReply
+-	50, // 60: nakama.peer.Peer.Envelope.partyMatchmakerAdd:type_name -> nakama.peer.Party.MatchmakerAdd
+-	51, // 61: nakama.peer.Peer.Envelope.PartyMatchmakerAddReply:type_name -> nakama.peer.Party.MatchmakerAddReply
+-	52, // 62: nakama.peer.Peer.Envelope.partyMatchmakerRemove:type_name -> nakama.peer.Party.MatchmakerRemove
+-	53, // 63: nakama.peer.Peer.Envelope.partyDataSend:type_name -> nakama.peer.Party.DataSend
+-	54, // 64: nakama.peer.Peer.Envelope.partyUpdate:type_name -> nakama.peer.Party.IndexEntry
+-	57, // 65: nakama.peer.Peer.Envelope.matchJoinAttempt:type_name -> nakama.peer.Match.JoinAttempt
+-	58, // 66: nakama.peer.Peer.Envelope.mathJoinAttemptReply:type_name -> nakama.peer.Match.JoinAttemptReply
+-	59, // 67: nakama.peer.Peer.Envelope.matchSendData:type_name -> nakama.peer.Match.SendData
+-	60, // 68: nakama.peer.Peer.Envelope.matchSignal:type_name -> nakama.peer.Match.Signal
+-	74, // 69: nakama.peer.Peer.Envelope.match:type_name -> nakama.api.Match
+-	75, // 70: nakama.peer.Peer.Envelope.error:type_name -> nakama.realtime.Error
+-	61, // 71: nakama.peer.Peer.Envelope.matchStateReply:type_name -> nakama.peer.Match.State
+-	76, // 72: nakama.peer.Peer.Envelope.nkEnvelope:type_name -> nakama.realtime.Envelope
+-	27, // 73: nakama.peer.Peer.Request.QueryEntry.value:type_name -> nakama.peer.Peer.Query
+-	19, // 74: nakama.peer.CheckPoint.ValueEntry.value:type_name -> nakama.peer.Point
+-	11, // 75: nakama.peer.Party.JoinRequest.presence:type_name -> nakama.peer.Presence
+-	77, // 76: nakama.peer.Party.Promote.userPresence:type_name -> nakama.realtime.UserPresence
+-	77, // 77: nakama.peer.Party.Accept.userPresence:type_name -> nakama.realtime.UserPresence
+-	77, // 78: nakama.peer.Party.Remove.userPresence:type_name -> nakama.realtime.UserPresence
+-	77, // 79: nakama.peer.Party.JoinRequestListReply.userPresence:type_name -> nakama.realtime.UserPresence
+-	55, // 80: nakama.peer.Party.MatchmakerAdd.stringProperties:type_name -> nakama.peer.Party.MatchmakerAdd.StringPropertiesEntry
+-	56, // 81: nakama.peer.Party.MatchmakerAdd.numericProperties:type_name -> nakama.peer.Party.MatchmakerAdd.NumericPropertiesEntry
+-	10, // 82: nakama.peer.Party.MatchmakerAddReply.presenceID:type_name -> nakama.peer.PresenceID
+-	62, // 83: nakama.peer.Match.JoinAttempt.vars:type_name -> nakama.peer.Match.JoinAttempt.VarsEntry
+-	63, // 84: nakama.peer.Match.JoinAttempt.metadata:type_name -> nakama.peer.Match.JoinAttempt.MetadataEntry
+-	23, // 85: nakama.peer.Match.JoinAttemptReply.presences:type_name -> nakama.peer.MatchPresence
+-	77, // 86: nakama.peer.Match.State.userPresence:type_name -> nakama.realtime.UserPresence
+-	68, // 87: nakama.peer.Leaderboard.Rank.Delete.data:type_name -> nakama.peer.Leaderboard.Rank.Item
+-	68, // 88: nakama.peer.Leaderboard.Rank.DeleteLeaderboard.data:type_name -> nakama.peer.Leaderboard.Rank.Item
+-	28, // 89: nakama.peer.PeerApi.Call:input_type -> nakama.peer.Peer.Request
+-	28, // 90: nakama.peer.PeerApi.Stream:input_type -> nakama.peer.Peer.Request
+-	29, // 91: nakama.peer.PeerApi.Call:output_type -> nakama.peer.Peer.ResponseWriter
+-	29, // 92: nakama.peer.PeerApi.Stream:output_type -> nakama.peer.Peer.ResponseWriter
+-	91, // [91:93] is the sub-list for method output_type
+-	89, // [89:91] is the sub-list for method input_type
+-	89, // [89:89] is the sub-list for extension type_name
+-	89, // [89:89] is the sub-list for extension extendee
+-	0,  // [0:89] is the sub-list for field type_name
++	13, // 0: nakama.peer.StreamUserLeave.stream:type_name -> nakama.peer.PresenceStream
++	0,  // 1: nakama.peer.Recipienter.action:type_name -> nakama.peer.Recipienter.Role
++	13, // 2: nakama.peer.Recipienter.stream:type_name -> nakama.peer.PresenceStream
++	72, // 3: nakama.peer.Frame.timestamp:type_name -> google.protobuf.Timestamp
++	31, // 4: nakama.peer.Frame.envelope:type_name -> nakama.peer.Peer.Envelope
++	19, // 5: nakama.peer.Frame.binaryLog:type_name -> nakama.peer.BinaryLog
++	10, // 6: nakama.peer.Frame.status:type_name -> nakama.peer.Status
++	73, // 7: nakama.peer.Frame.event:type_name -> nakama.api.AnyRequest
++	9,  // 8: nakama.peer.State.nodes:type_name -> nakama.peer.StateNode
++	12, // 9: nakama.peer.StateNode.Presences:type_name -> nakama.peer.Presence
++	23, // 10: nakama.peer.StateNode.matchmaker:type_name -> nakama.peer.MatchmakerExtract
++	55, // 11: nakama.peer.StateNode.partyIndexEntry:type_name -> nakama.peer.Party.IndexEntry
++	72, // 12: nakama.peer.Status.create_time:type_name -> google.protobuf.Timestamp
++	13, // 13: nakama.peer.Presence.stream:type_name -> nakama.peer.PresenceStream
++	14, // 14: nakama.peer.Presence.meta:type_name -> nakama.peer.PresenceMeta
++	38, // 15: nakama.peer.NodeMeta.vars:type_name -> nakama.peer.NodeMeta.VarsEntry
++	1,  // 16: nakama.peer.NodeMeta.status:type_name -> nakama.peer.NodeMeta.Status
++	2,  // 17: nakama.peer.NodeMeta.balancer:type_name -> nakama.peer.NodeMeta.Balancer
++	13, // 18: nakama.peer.UntrackValue.stream:type_name -> nakama.peer.PresenceStream
++	13, // 19: nakama.peer.UntrackValue.skip:type_name -> nakama.peer.PresenceStream
++	12, // 20: nakama.peer.BinaryLog.track:type_name -> nakama.peer.Presence
++	17, // 21: nakama.peer.BinaryLog.untrack:type_name -> nakama.peer.UntrackValue
++	16, // 22: nakama.peer.BinaryLog.ban:type_name -> nakama.peer.BanValue
++	12, // 23: nakama.peer.BinaryLog.updateTrack:type_name -> nakama.peer.Presence
++	23, // 24: nakama.peer.BinaryLog.matchmakerAdd:type_name -> nakama.peer.MatchmakerExtract
++	23, // 25: nakama.peer.BinaryLog.matchmakerRemoveSession:type_name -> nakama.peer.MatchmakerExtract
++	23, // 26: nakama.peer.BinaryLog.matchmakerRemoveSessionAll:type_name -> nakama.peer.MatchmakerExtract
++	23, // 27: nakama.peer.BinaryLog.matchmakerRemoveParty:type_name -> nakama.peer.MatchmakerExtract
++	23, // 28: nakama.peer.BinaryLog.matchmakerRemovePartyAll:type_name -> nakama.peer.MatchmakerExtract
++	23, // 29: nakama.peer.BinaryLog.matchmakerRemoveAll:type_name -> nakama.peer.MatchmakerExtract
++	39, // 30: nakama.peer.BinaryLog.matchmakerRemove:type_name -> nakama.peer.BinaryLog.PartyMatchmakerRemove
++	55, // 31: nakama.peer.BinaryLog.partyCreate:type_name -> nakama.peer.Party.IndexEntry
++	65, // 32: nakama.peer.BinaryLog.leaderboardCreate:type_name -> nakama.peer.Leaderboard.Create
++	65, // 33: nakama.peer.BinaryLog.leaderboardInsert:type_name -> nakama.peer.Leaderboard.Create
++	66, // 34: nakama.peer.BinaryLog.leaderboardCreateTournament:type_name -> nakama.peer.Leaderboard.CreateTournament
++	66, // 35: nakama.peer.BinaryLog.leaderboardInsertTournament:type_name -> nakama.peer.Leaderboard.CreateTournament
++	68, // 36: nakama.peer.BinaryLog.leaderboardRankCreate:type_name -> nakama.peer.Leaderboard.Rank.Insert
++	70, // 37: nakama.peer.BinaryLog.leaderboardRankDelete:type_name -> nakama.peer.Leaderboard.Rank.Delete
++	71, // 38: nakama.peer.BinaryLog.leaderboardRankDeleteLeaderboard:type_name -> nakama.peer.Leaderboard.Rank.DeleteLeaderboard
++	40, // 39: nakama.peer.Point.point:type_name -> nakama.peer.Point.PointEntry
++	41, // 40: nakama.peer.CheckPoint.value:type_name -> nakama.peer.CheckPoint.ValueEntry
++	22, // 41: nakama.peer.MatchmakerExtract.presences:type_name -> nakama.peer.MatchmakerPresence
++	42, // 42: nakama.peer.MatchmakerExtract.stringProperties:type_name -> nakama.peer.MatchmakerExtract.StringPropertiesEntry
++	43, // 43: nakama.peer.MatchmakerExtract.numericProperties:type_name -> nakama.peer.MatchmakerExtract.NumericPropertiesEntry
++	32, // 44: nakama.peer.Peer.Request.header:type_name -> nakama.peer.Peer.Request.HeaderEntry
++	33, // 45: nakama.peer.Peer.Request.query:type_name -> nakama.peer.Peer.Request.QueryEntry
++	34, // 46: nakama.peer.Peer.Request.context:type_name -> nakama.peer.Peer.Request.ContextEntry
++	35, // 47: nakama.peer.Peer.ResponseWriter.header:type_name -> nakama.peer.Peer.ResponseWriter.HeaderEntry
++	36, // 48: nakama.peer.Peer.ResponseWriter.context:type_name -> nakama.peer.Peer.ResponseWriter.ContextEntry
++	5,  // 49: nakama.peer.Peer.ResponseWriter.recipient:type_name -> nakama.peer.Recipienter
++	74, // 50: nakama.peer.Peer.ResponseWriter.notifications:type_name -> nakama.realtime.Notifications
++	37, // 51: nakama.peer.Peer.Envelope.context:type_name -> nakama.peer.Peer.Envelope.ContextEntry
++	5,  // 52: nakama.peer.Peer.Envelope.recipient:type_name -> nakama.peer.Recipienter
++	7,  // 53: nakama.peer.Peer.Envelope.disconnect:type_name -> nakama.peer.Disconnect
++	44, // 54: nakama.peer.Peer.Envelope.partyJoinRequest:type_name -> nakama.peer.Party.JoinRequest
++	45, // 55: nakama.peer.Peer.Envelope.partyPromote:type_name -> nakama.peer.Party.Promote
++	46, // 56: nakama.peer.Peer.Envelope.partyAccept:type_name -> nakama.peer.Party.Accept
++	47, // 57: nakama.peer.Peer.Envelope.partyRemove:type_name -> nakama.peer.Party.Remove
++	48, // 58: nakama.peer.Peer.Envelope.partyClose:type_name -> nakama.peer.Party.Close
++	49, // 59: nakama.peer.Peer.Envelope.partyJoinRequestList:type_name -> nakama.peer.Party.JoinRequestList
++	50, // 60: nakama.peer.Peer.Envelope.partyJoinRequestListReply:type_name -> nakama.peer.Party.JoinRequestListReply
++	51, // 61: nakama.peer.Peer.Envelope.partyMatchmakerAdd:type_name -> nakama.peer.Party.MatchmakerAdd
++	52, // 62: nakama.peer.Peer.Envelope.PartyMatchmakerAddReply:type_name -> nakama.peer.Party.MatchmakerAddReply
++	53, // 63: nakama.peer.Peer.Envelope.partyMatchmakerRemove:type_name -> nakama.peer.Party.MatchmakerRemove
++	54, // 64: nakama.peer.Peer.Envelope.partyDataSend:type_name -> nakama.peer.Party.DataSend
++	55, // 65: nakama.peer.Peer.Envelope.partyUpdate:type_name -> nakama.peer.Party.IndexEntry
++	58, // 66: nakama.peer.Peer.Envelope.matchJoinAttempt:type_name -> nakama.peer.Match.JoinAttempt
++	59, // 67: nakama.peer.Peer.Envelope.mathJoinAttemptReply:type_name -> nakama.peer.Match.JoinAttemptReply
++	60, // 68: nakama.peer.Peer.Envelope.matchSendData:type_name -> nakama.peer.Match.SendData
++	61, // 69: nakama.peer.Peer.Envelope.matchSignal:type_name -> nakama.peer.Match.Signal
++	75, // 70: nakama.peer.Peer.Envelope.match:type_name -> nakama.api.Match
++	76, // 71: nakama.peer.Peer.Envelope.error:type_name -> nakama.realtime.Error
++	62, // 72: nakama.peer.Peer.Envelope.matchStateReply:type_name -> nakama.peer.Match.State
++	77, // 73: nakama.peer.Peer.Envelope.nkEnvelope:type_name -> nakama.realtime.Envelope
++	4,  // 74: nakama.peer.Peer.Envelope.streamUserLeave:type_name -> nakama.peer.StreamUserLeave
++	28, // 75: nakama.peer.Peer.Request.QueryEntry.value:type_name -> nakama.peer.Peer.Query
++	20, // 76: nakama.peer.CheckPoint.ValueEntry.value:type_name -> nakama.peer.Point
++	12, // 77: nakama.peer.Party.JoinRequest.presence:type_name -> nakama.peer.Presence
++	78, // 78: nakama.peer.Party.Promote.userPresence:type_name -> nakama.realtime.UserPresence
++	78, // 79: nakama.peer.Party.Accept.userPresence:type_name -> nakama.realtime.UserPresence
++	78, // 80: nakama.peer.Party.Remove.userPresence:type_name -> nakama.realtime.UserPresence
++	78, // 81: nakama.peer.Party.JoinRequestListReply.userPresence:type_name -> nakama.realtime.UserPresence
++	56, // 82: nakama.peer.Party.MatchmakerAdd.stringProperties:type_name -> nakama.peer.Party.MatchmakerAdd.StringPropertiesEntry
++	57, // 83: nakama.peer.Party.MatchmakerAdd.numericProperties:type_name -> nakama.peer.Party.MatchmakerAdd.NumericPropertiesEntry
++	11, // 84: nakama.peer.Party.MatchmakerAddReply.presenceID:type_name -> nakama.peer.PresenceID
++	63, // 85: nakama.peer.Match.JoinAttempt.vars:type_name -> nakama.peer.Match.JoinAttempt.VarsEntry
++	64, // 86: nakama.peer.Match.JoinAttempt.metadata:type_name -> nakama.peer.Match.JoinAttempt.MetadataEntry
++	24, // 87: nakama.peer.Match.JoinAttemptReply.presences:type_name -> nakama.peer.MatchPresence
++	78, // 88: nakama.peer.Match.State.userPresence:type_name -> nakama.realtime.UserPresence
++	69, // 89: nakama.peer.Leaderboard.Rank.Delete.data:type_name -> nakama.peer.Leaderboard.Rank.Item
++	69, // 90: nakama.peer.Leaderboard.Rank.DeleteLeaderboard.data:type_name -> nakama.peer.Leaderboard.Rank.Item
++	29, // 91: nakama.peer.PeerApi.Call:input_type -> nakama.peer.Peer.Request
++	29, // 92: nakama.peer.PeerApi.Stream:input_type -> nakama.peer.Peer.Request
++	30, // 93: nakama.peer.PeerApi.Call:output_type -> nakama.peer.Peer.ResponseWriter
++	30, // 94: nakama.peer.PeerApi.Stream:output_type -> nakama.peer.Peer.ResponseWriter
++	93, // [93:95] is the sub-list for method output_type
++	91, // [91:93] is the sub-list for method input_type
++	91, // [91:91] is the sub-list for extension type_name
++	91, // [91:91] is the sub-list for extension extendee
++	0,  // [0:91] is the sub-list for field type_name
+ }
+ 
+ func init() { file_peer_proto_init() }
+@@ -5642,17 +5720,17 @@ func file_peer_proto_init() {
+ 	if File_peer_proto != nil {
+ 		return
+ 	}
+-	file_peer_proto_msgTypes[1].OneofWrappers = []any{
++	file_peer_proto_msgTypes[2].OneofWrappers = []any{
+ 		(*Recipienter_Token)(nil),
+ 		(*Recipienter_Stream)(nil),
+ 	}
+-	file_peer_proto_msgTypes[2].OneofWrappers = []any{
++	file_peer_proto_msgTypes[3].OneofWrappers = []any{
+ 		(*Frame_Envelope)(nil),
+ 		(*Frame_BinaryLog)(nil),
+ 		(*Frame_Status)(nil),
+ 		(*Frame_Event)(nil),
+ 	}
+-	file_peer_proto_msgTypes[15].OneofWrappers = []any{
++	file_peer_proto_msgTypes[16].OneofWrappers = []any{
+ 		(*BinaryLog_Track)(nil),
+ 		(*BinaryLog_Untrack)(nil),
+ 		(*BinaryLog_Ban)(nil),
+@@ -5675,16 +5753,16 @@ func file_peer_proto_init() {
+ 		(*BinaryLog_LeaderboardRankDelete)(nil),
+ 		(*BinaryLog_LeaderboardRankDeleteLeaderboard)(nil),
+ 	}
+-	file_peer_proto_msgTypes[25].OneofWrappers = []any{
++	file_peer_proto_msgTypes[26].OneofWrappers = []any{
+ 		(*Peer_Request_BytesContent)(nil),
+ 		(*Peer_Request_StringContent)(nil),
+ 	}
+-	file_peer_proto_msgTypes[26].OneofWrappers = []any{
++	file_peer_proto_msgTypes[27].OneofWrappers = []any{
+ 		(*Peer_ResponseWriter_BytesContent)(nil),
+ 		(*Peer_ResponseWriter_StringContent)(nil),
+ 		(*Peer_ResponseWriter_Notifications)(nil),
+ 	}
+-	file_peer_proto_msgTypes[27].OneofWrappers = []any{
++	file_peer_proto_msgTypes[28].OneofWrappers = []any{
+ 		(*Peer_Envelope_SingleSocket)(nil),
+ 		(*Peer_Envelope_Disconnect)(nil),
+ 		(*Peer_Envelope_PartyJoinRequest)(nil),
+@@ -5713,6 +5791,7 @@ func file_peer_proto_init() {
+ 		(*Peer_Envelope_MatchSignalReply)(nil),
+ 		(*Peer_Envelope_MatchStateReply)(nil),
+ 		(*Peer_Envelope_NkEnvelope)(nil),
++		(*Peer_Envelope_StreamUserLeave)(nil),
+ 	}
+ 	type x struct{}
+ 	out := protoimpl.TypeBuilder{
+@@ -5720,7 +5799,7 @@ func file_peer_proto_init() {
+ 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
+ 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_peer_proto_rawDesc), len(file_peer_proto_rawDesc)),
+ 			NumEnums:      3,
+-			NumMessages:   68,
++			NumMessages:   69,
+ 			NumExtensions: 0,
+ 			NumServices:   1,
+ 		},
+diff --git a/vendor/github.com/doublemo/nakama-kit/pb/peer.proto b/vendor/github.com/doublemo/nakama-kit/pb/peer.proto
+index a5a6b3baa..c677a6073 100644
+--- a/vendor/github.com/doublemo/nakama-kit/pb/peer.proto
++++ b/vendor/github.com/doublemo/nakama-kit/pb/peer.proto
+@@ -101,10 +101,19 @@ message Peer{
+             string matchSignalReply = 29;
+             Match.State matchStateReply = 30;
+             realtime.Envelope nkEnvelope = 31;
++            // playwind L7（fork 号段 900+）：跨节点群组流驱逐，见 server/peer_group_evict.go
++            StreamUserLeave streamUserLeave = 901;
+         }
+     }
+ }
+ 
++// playwind L7：让每个节点把某用户从某条流上摘掉（只处理接收节点本地的会话）。
++// ⚠️ 本文件在 vendor 下 —— 任何一次 `go mod vendor` 都会抹掉本改动，见 patches/L7-group-stream-evict.patch。
++message StreamUserLeave {
++    PresenceStream stream = 1;
++    string user_id = 2;
++}
++
+ message Recipienter {
+     enum Role {
+         SESSIONID = 0;
