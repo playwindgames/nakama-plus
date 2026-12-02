@@ -33,6 +33,23 @@ func (t *LocalTracker) Range(fn func(sessionID uuid.UUID, presences []*Presence)
 
 func (t *LocalTracker) MergeRemoteState(fromNode string, presences []*pb.Presence) {
 	t.Lock()
+	t.mergeRemoteStateLocked(presences)
+	t.Unlock()
+}
+
+// ReplaceNodeState 在**一次加锁**内把 node 的在线记录整体替换为 presences。
+// playwind L11：原来全量同步是 ClearTrackByNode + MergeRemoteState 两次加锁，两步之间读者会看到
+// 该节点一条在线记录都没有（发给远端玩家的通知没有投递目标、加入频道返回的成员列表缺人）。
+// L11 之后空闲期每次 push/pull 都会走这里，所以必须原子（审查 M1）。
+func (t *LocalTracker) ReplaceNodeState(node string, presences []*pb.Presence) {
+	t.Lock()
+	t.clearTrackByNodeLocked(map[string]bool{node: true})
+	t.mergeRemoteStateLocked(presences)
+	t.Unlock()
+}
+
+// mergeRemoteStateLocked：调用方须持有 t 的写锁。
+func (t *LocalTracker) mergeRemoteStateLocked(presences []*pb.Presence) {
 	for _, presence := range presences {
 		sessionID := uuid.FromStringOrNil(presence.GetSessionID())
 		userID := uuid.FromStringOrNil(presence.GetUserID())
@@ -71,7 +88,6 @@ func (t *LocalTracker) MergeRemoteState(fromNode string, presences []*pb.Presenc
 			}
 		}
 	}
-	t.Unlock()
 }
 
 func (t *LocalTracker) ClearRemoteTrack() {
@@ -116,6 +132,12 @@ func (t *LocalTracker) ClearRemoteTrack() {
 
 func (t *LocalTracker) ClearTrackByNode(nodes map[string]bool) {
 	t.Lock()
+	t.clearTrackByNodeLocked(nodes)
+	t.Unlock()
+}
+
+// clearTrackByNodeLocked：调用方须持有 t 的写锁。
+func (t *LocalTracker) clearTrackByNodeLocked(nodes map[string]bool) {
 	for sessionID, bySession := range t.presencesBySession {
 		deleted := false
 		for pc := range bySession {
@@ -151,7 +173,6 @@ func (t *LocalTracker) ClearTrackByNode(nodes map[string]bool) {
 			delete(t.presencesBySession, sessionID)
 		}
 	}
-	t.Unlock()
 }
 
 func (t *LocalTracker) TrackPeer(sessionID uuid.UUID, userID uuid.UUID, ops []*TrackerOp) {

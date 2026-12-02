@@ -173,6 +173,8 @@ type Tracker interface {
 	// Loop stream
 	Range(fn func(sessionID uuid.UUID, presences []*Presence) bool)
 	MergeRemoteState(node string, presences []*pb.Presence)
+	// playwind L11：一次加锁内整体替换某节点的在线记录（全量同步用）
+	ReplaceNodeState(node string, presences []*pb.Presence)
 	ClearTrackByNode(nodes map[string]bool)
 	ClearRemoteTrack()
 	SetPeer(peer Peer)
@@ -414,7 +416,8 @@ func (t *LocalTracker) Untrack(sessionID uuid.UUID, stream PresenceStream, userI
 		node = otherNode[0]
 	}
 
-	pc := presenceCompact{ID: PresenceID{Node: t.name, SessionID: sessionID}, Stream: stream, UserID: userID}
+	// playwind L10：查找键用记录所在的节点名（远端记录以远端节点名为键存放）；原来用 t.name，远端 Untrack 永远查不到（U3）
+	pc := presenceCompact{ID: PresenceID{Node: node, SessionID: sessionID}, Stream: stream, UserID: userID}
 	t.Lock()
 
 	bySession, anyTracked := t.presencesBySession[sessionID]
