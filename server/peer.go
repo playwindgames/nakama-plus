@@ -7,6 +7,8 @@ import (
 	"math"
 	coreruntime "runtime"
 	"runtime/debug"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"github.com/doublemo/nakama-plus/v3/internal/worker"
 	"github.com/gofrs/uuid/v5"
 	"github.com/hashicorp/memberlist"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	uberatomic "go.uber.org/atomic"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -104,6 +107,12 @@ type (
 		serviceRegistry        kit.ServiceRegistry
 		etcdClient             *kit.EtcdClientV3
 		leader                 *PeerLeader
+		registrar              *peerRegistrar       // playwind L14：etcd 注册自愈
+		svcMu                  sync.Mutex           // playwind L14：串行化 onServiceUpdate / 对账
+		pendingRemoval         map[string]time.Time // playwind L14 R2：role/name → 首次发现从 etcd 消失的时刻
+		memberlistMissing      map[string]time.Time // playwind L14 ⑤：在注册表但不在 memberlist 的首次发现时刻
+		membershipMismatchAt   time.Time            // playwind L14 ⑧：两套成员集合开始不一致的时刻
+		lastServicesSig        string               // playwind L14：上次记 Info 时的节点集合
 		runtime                *Runtime
 		metrics                Metrics
 		sessionRegistry        SessionRegistry
@@ -169,6 +178,8 @@ func NewLocalPeer(db *sql.DB, logger *zap.Logger, name string, metadata map[stri
 		runtime:                runtime,
 		partyIndexOffset:       uberatomic.NewInt64(0),
 		createTime:             createTime,
+		pendingRemoval:         make(map[string]time.Time),
+		memberlistMissing:      make(map[string]time.Time),
 	}
 
 	cfg := toMemberlistConfig(s, name, c)
@@ -557,18 +568,16 @@ func (s *LocalPeer) Shutdown() {
 				zap.Int("numMembers", s.memberlist.NumMembers()))
 		}()
 
-		// Stop leader election first
+		// playwind L14 ⑦：先停注册组件（之后 leader 的元数据更新、重新注册都是空操作，不会把键写回来），
+		// 它会在超时内删键、撤销租约；再停 leader。etcd 不可达时整体最多等 5 秒，不阻塞 memberlist.Leave。
+		if s.registrar != nil {
+			s.logger.Debug("Deregistering from etcd")
+			s.registrar.Stop(5 * time.Second)
+		}
+
 		if s.leader != nil {
 			s.logger.Debug("Stopping leader election")
 			s.leader.Stop()
-		}
-
-		// Deregister from etcd
-		if s.etcdClient != nil {
-			s.logger.Debug("Deregistering from etcd")
-			if err := s.etcdClient.Deregister(s.endpoint.Name()); err != nil {
-				s.logger.Warn("Failed to deregister from etcd", zap.Error(err))
-			}
 		}
 
 		// Shutdown service registry
@@ -617,17 +626,18 @@ func (s *LocalPeer) Shutdown() {
 
 func (s *LocalPeer) Join(members ...string) (int, error) {
 	if s.etcdClient != nil {
-		md, err := s.endpoint.MarshalJSON()
-		if err != nil {
-			s.logger.Fatal("Failed to marshal metadata", zap.Error(err))
-		}
-
-		if err := s.etcdClient.Register(s.endpoint.Name(), string(md)); err != nil {
+		// playwind L14 ①：server 侧自管注册（租约丢失自动重新注册），不再用 kit 的一次性 Register。
+		s.registrar = newPeerRegistrar(s.logger, newEtcdRegistrationBackend(s.etcdClient.GetClient()),
+			s.etcdClient.Key(s.endpoint.Name()), func() (string, error) {
+				md, err := s.endpoint.MarshalJSON()
+				return string(md), err
+			})
+		if err := s.registrar.Start(s.ctx); err != nil {
 			s.logger.Fatal("Failed to register service", zap.Error(err))
 		}
 
 		if s.config.LeaderElection {
-			leader, err := NewPeerLeader(s.ctx, s.logger, s.etcdClient)
+			leader, err := NewPeerLeader(s.ctx, s.logger, s.etcdClient, s.registrar.MetadataChanged)
 			if err != nil {
 				s.logger.Fatal("Failed to create PeerLeader", zap.Error(err))
 			}
@@ -644,6 +654,7 @@ func (s *LocalPeer) Join(members ...string) (int, error) {
 			}
 		}
 		go s.processWatch()
+		go s.processClusterReconcile()
 	}
 
 	n, err := s.memberlist.Join(members)
@@ -653,6 +664,22 @@ func (s *LocalPeer) Join(members ...string) (int, error) {
 
 	return n, nil
 }
+
+// RegistrationHealthy：playwind L14 R1。本节点的 etcd 注册是否可信；未接 etcd 时恒为 true。
+// 排行榜调度器据此决定本节点能否执行回调（见 leaderboard_scheduler.go installCanRun）。
+func (s *LocalPeer) RegistrationHealthy() bool {
+	if s.registrar == nil {
+		return true
+	}
+	return s.registrar.Healthy()
+}
+
+// registrationHealthReporter 由 installCanRun 以可选接口方式使用（不扩 Peer 接口，避免改动全部实现）。
+type registrationHealthReporter interface {
+	RegistrationHealthy() bool
+}
+
+var _ registrationHealthReporter = (*LocalPeer)(nil)
 
 func (s *LocalPeer) Leader() bool {
 	return s.endpoint.Leader()
@@ -1052,6 +1079,9 @@ func (s *LocalPeer) GetCacher() *PeerCacher {
 	return s.cacher
 }
 
+// processWatch：playwind L14 ⑥。用原生 clientv3 watch 服务前缀，断开后自动重建。
+// 先 Get 拿到条目与 revision，再从 revision+1 开 watch，两者之间不漏事件；
+// 原 kit Watch 在通道结束 / Canceled 时直接 return 且不通知，之后注册表永远不再更新。
 func (s *LocalPeer) processWatch() {
 	defer func() {
 		if r := recover(); r != nil {
@@ -1061,20 +1091,69 @@ func (s *LocalPeer) processWatch() {
 	}()
 
 	s.logger.Info("Starting service watch for cluster")
-	ch := make(chan struct{}, 1)
-	go s.etcdClient.Watch(ch)
-
-	for {
+	cli := s.etcdClient.GetClient()
+	prefix := s.etcdClient.ServicePrefix()
+	backoff := time.Second
+	sleep := func() bool {
 		select {
-		case _, ok := <-ch:
-			if !ok {
-				s.logger.Warn("Watch channel closed unexpectedly")
+		case <-s.ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+		if backoff *= 2; backoff > 10*time.Second {
+			backoff = 10 * time.Second
+		}
+		return true
+	}
+
+	for s.ctx.Err() == nil {
+		rev, err := s.syncServices()
+		if err != nil {
+			s.logger.Warn("Failed to sync cluster services from etcd, will retry", zap.Error(err))
+			if !sleep() {
 				return
 			}
-			s.onServiceUpdate()
+			continue
+		}
+		// etcd 可达：正在退避的重新注册立即重试
+		if s.registrar != nil {
+			s.registrar.Kick()
+		}
 
-		case <-s.ctx.Done():
+		wctx, cancel := context.WithCancel(clientv3.WithRequireLeader(s.ctx))
+		wch := cli.Watch(wctx, prefix, clientv3.WithPrefix(), clientv3.WithRev(rev+1))
+		backoff = time.Second
+		reason := s.consumeWatch(wch)
+		cancel()
+		if s.ctx.Err() != nil {
 			return
+		}
+		s.logger.Warn("Service watch for cluster broken, rebuilding", zap.String("reason", reason))
+		if !sleep() {
+			return
+		}
+	}
+}
+
+// consumeWatch 处理 watch 事件直到通道结束、被取消或出错，返回原因。
+func (s *LocalPeer) consumeWatch(wch clientv3.WatchChan) string {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return "shutdown"
+		case wr, ok := <-wch:
+			if !ok {
+				return "channel_closed"
+			}
+			if wr.Canceled {
+				return "canceled"
+			}
+			if err := wr.Err(); err != nil {
+				return err.Error()
+			}
+			if len(wr.Events) > 0 {
+				s.onServiceUpdate()
+			}
 		}
 	}
 }
@@ -1133,16 +1212,45 @@ func (s *LocalPeer) onServiceUpdate() {
 	if s.etcdClient == nil {
 		return
 	}
-
-	entries, err := s.etcdClient.GetEntries()
-	if err != nil {
+	if _, err := s.syncServices(); err != nil {
 		s.logger.Warn("failed to GetEntries", zap.Error(err))
-		return
 	}
+}
+
+// syncServices 从 etcd 取当前全部条目并应用到注册表，返回这次读取的 revision。
+func (s *LocalPeer) syncServices() (int64, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, registrationOpTimeout)
+	resp, err := s.etcdClient.GetClient().Get(ctx, s.etcdClient.ServicePrefix(), clientv3.WithPrefix())
+	cancel()
+	if err != nil {
+		return 0, err
+	}
+	entries := make([]string, len(resp.Kvs))
+	for i, kv := range resp.Kvs {
+		entries[i] = string(kv.Value)
+	}
+	s.applyServiceEntries(entries, time.Now())
+	return resp.Header.Revision, nil
+}
+
+// removalGrace：playwind L14 R2 的宽限期。
+func (s *LocalPeer) removalGrace() time.Duration {
+	if s.config != nil && s.config.RegistryRemovalGraceSec > 0 {
+		return time.Duration(s.config.RegistryRemovalGraceSec) * time.Second
+	}
+	return defaultRegistryRemovalGrace
+}
+
+// applyServiceEntries 按 etcd 条目更新注册表。新出现的节点立即加入；
+// playwind L14 R2：从条目中消失的节点**延迟移除**——持续消失超过宽限期，或 memberlist 已报告它离开，才移除。
+// etcd 整体中断再恢复的几秒里，各节点读到的条目残缺且彼此不同；立即删除会让各节点的哈希环不一致，
+// 同一个排行榜回调被两个节点各执行一次（重复发奖）。本节点自己从不移除（由 R1 管）。
+func (s *LocalPeer) applyServiceEntries(entries []string, now time.Time) {
+	s.svcMu.Lock()
+	defer s.svcMu.Unlock()
 
 	nodes := make(map[string]map[string]bool)
 	nodesname := make([]string, 0, len(entries))
-	nodesremoved := make([]string, 0, len(entries))
 	for _, v := range entries {
 		var md pb.NodeMeta
 		if err := s.protojsonUnmarshaler.Unmarshal([]byte(v), &md); err != nil {
@@ -1188,30 +1296,58 @@ func (s *LocalPeer) onServiceUpdate() {
 		}
 	}
 
+	grace := s.removalGrace()
+	nodesremoved := make([]string, 0)
+	nodespending := make([]string, 0)
+	seen := make(map[string]bool)
 	s.serviceRegistry.Range(func(key string, value kit.Service) bool {
-		m, ok := nodes[key]
-		if !ok {
-			nodesremoved = append(nodesremoved, key)
-			s.serviceRegistry.Delete(value)
-			return true
-		}
-
+		m := nodes[key]
 		removed := make([]string, 0)
-		n := 0
 		for _, client := range value.GetClients() {
-			if !m[client.Name()] {
-				nodesremoved = append(nodesremoved, client.Name())
-				removed = append(removed, client.Name())
-				n++
+			name := client.Name()
+			pendingKey := key + "/" + name
+			seen[pendingKey] = true
+			if m[name] {
+				delete(s.pendingRemoval, pendingKey)
+				continue
 			}
+			if key == kit.SERVICE_NAME && name == s.endpoint.Name() {
+				continue // 本节点自己：缺席说明本节点注册不健康，由 R1 停止执行，环里保留自己以免与他人视图不一致
+			}
+			first, pending := s.pendingRemoval[pendingKey]
+			if !pending {
+				first = now
+				s.pendingRemoval[pendingKey] = now
+			}
+			_, inMemberlist := s.members.Load(name)
+			leftMemberlist := key == kit.SERVICE_NAME && !inMemberlist
+			if leftMemberlist || now.Sub(first) >= grace {
+				removed = append(removed, name)
+				delete(s.pendingRemoval, pendingKey)
+				continue
+			}
+			nodespending = append(nodespending, name)
 		}
-
-		if n > 0 {
-			s.serviceRegistry.Delete(value, removed...)
+		if len(removed) > 0 {
+			nodesremoved = append(nodesremoved, removed...)
+			s.serviceRegistry.Deregister(key, removed...)
 		}
 		return true
 	})
-	s.logger.Info("Updated services for cluster", zap.Strings("nodes", nodesname), zap.Strings("removed", nodesremoved))
+	for k := range s.pendingRemoval {
+		if !seen[k] {
+			delete(s.pendingRemoval, k)
+		}
+	}
+	// 定期对账每 5 秒调一次：集合没变化时只记 Debug，避免刷屏
+	sort.Strings(nodesname)
+	sig := strings.Join(nodesname, ",")
+	if sig != s.lastServicesSig || len(nodesremoved) > 0 || len(nodespending) > 0 {
+		s.lastServicesSig = sig
+		s.logger.Info("Updated services for cluster", zap.Strings("nodes", nodesname), zap.Strings("removed", nodesremoved), zap.Strings("pending_removal", nodespending))
+	} else {
+		s.logger.Debug("Updated services for cluster", zap.Strings("nodes", nodesname))
+	}
 }
 
 func (s *LocalPeer) onNotifyMsg(msg []byte) {

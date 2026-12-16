@@ -30,10 +30,12 @@ type PeerLeader struct {
 	election    *concurrency.Election
 	etcdClient  *kit.EtcdClientV3
 	electionKey string
-	once        sync.Once
+	// playwind L14 ③：元数据（leader 标记）变化时通知注册组件，由它用当前租约重写注册值
+	onMetadataChanged func()
+	once              sync.Once
 }
 
-func NewPeerLeader(ctx context.Context, logger *zap.Logger, etcdClient *kit.EtcdClientV3) (*PeerLeader, error) {
+func NewPeerLeader(ctx context.Context, logger *zap.Logger, etcdClient *kit.EtcdClientV3, onMetadataChanged func()) (*PeerLeader, error) {
 	session, err := concurrency.NewSession(etcdClient.GetClient(), concurrency.WithTTL(PEERLEADER_SESSION_TTL))
 	if err != nil {
 		return nil, err
@@ -55,6 +57,8 @@ func NewPeerLeader(ctx context.Context, logger *zap.Logger, etcdClient *kit.Etcd
 		election:    election,
 		electionKey: electionKey,
 		etcdClient:  etcdClient,
+
+		onMetadataChanged: onMetadataChanged,
 	}, nil
 }
 
@@ -179,19 +183,10 @@ func (s *PeerLeader) reconnect() {
 }
 
 func (s *PeerLeader) update(endpoint Endpoint, memberlist *memberlist.Memberlist) {
-	md, err := endpoint.MarshalJSON()
-	if err != nil {
-		s.logger.Warn("Failed to marshal metadata", zap.Error(err))
-		return
-	}
-
-	if s.etcdClient == nil {
-		s.logger.Error("etcdClient is nil, cannot Update metadata", zap.String("node", endpoint.Name()))
-		return
-	}
-
-	if err := s.etcdClient.Update(endpoint.Name(), string(md)); err != nil {
-		s.logger.Warn("Failed to update service", zap.Error(err))
+	// playwind L14 ③：原来在这里用 kit 的 Update（旧租约 ID）直接写 etcd，租约丢失后报
+	// requested lease not found；现在交给注册组件用当前租约写（值在它那里按此刻的 endpoint 序列化）。
+	if s.onMetadataChanged != nil {
+		s.onMetadataChanged()
 	}
 
 	memberlist.UpdateNode(time.Second)
@@ -202,7 +197,8 @@ func (s *PeerLeader) Stop() {
 		if s.cancel == nil {
 			return
 		}
-		_ = s.session.Close()
+		// playwind L14：先 cancel 再关 session——反过来时 Run 循环会看到 session.Done 去重建 session，甚至再次参选
 		s.cancel()
+		_ = s.session.Close()
 	})
 }

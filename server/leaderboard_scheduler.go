@@ -132,6 +132,14 @@ func (ls *LocalLeaderboardScheduler) installCanRun(runtime *Runtime) {
 			return true
 		}
 
+		// playwind L14 R1：本节点的 etcd 注册不健康（租约丢失 / 正在重新注册 / 刚注册还没被别人看到）时，
+		// 其他节点可能已经不把本节点算进哈希环、接手了本节点的榜 ⇒ 本节点执行就是重复发奖。宁漏不重。
+		if h, ok := peer.(registrationHealthReporter); ok && !h.RegistrationHealthy() {
+			ls.logger.Warn("Leaderboard scheduler skipping callback: local etcd registration unhealthy",
+				zap.String("leaderboard_id", key))
+			return false
+		}
+
 		service, ok := peer.GetServiceRegistry().Get(kit.SERVICE_NAME)
 		if !ok {
 			// fail-closed：宁可漏一次也不能重复发奖。
