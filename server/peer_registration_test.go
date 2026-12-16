@@ -584,3 +584,20 @@ func TestPeerOnClusterMergedReloadsLeaderboards(t *testing.T) {
 		t.Fatalf("合回后应从 DB 重载榜单缓存并让调度器重算：refresh=%d update=%d", cache.refreshed.Load(), sched.updated.Load())
 	}
 }
+
+// ⑧：本节点同时在 members 里时不能被算两次（集成 I1 发现：误报「成员集合不一致」）。
+func TestPeerMembershipSetsNoDoubleSelf(t *testing.T) {
+	s := newTestPeerForRegistry(t, "A")
+	for _, n := range []string{"A", "B"} {
+		s.members.Store(n, &fakeEndpoint{name: n})
+	}
+	s.applyServiceEntries([]string{nodeEntry(t, "A", 1), nodeEntry(t, "B", 2)}, time.Now())
+	reg, gos := s.membershipSets()
+	if !equalStrings(reg, gos) || len(gos) != 2 {
+		t.Fatalf("registry=%v memberlist=%v，应相等且各 2 个", reg, gos)
+	}
+	s.members.Delete("B")
+	if reg, gos := s.membershipSets(); equalStrings(reg, gos) {
+		t.Fatalf("B 不在 memberlist 时应不相等：%v vs %v", reg, gos)
+	}
+}

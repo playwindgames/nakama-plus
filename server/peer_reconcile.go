@@ -122,19 +122,7 @@ func (s *LocalPeer) onClusterMerged() {
 
 // reportMembership：⑧。比较注册表与 memberlist 的成员**集合**；不一致持续超过阈值，每分钟记一次 Warn。
 func (s *LocalPeer) reportMembership(now, lastWarn time.Time) time.Time {
-	registry := make([]string, 0)
-	if svc, ok := s.serviceRegistry.Get(kit.SERVICE_NAME); ok {
-		for _, c := range svc.GetClients() {
-			registry = append(registry, c.Name())
-		}
-	}
-	gossip := []string{s.endpoint.Name()}
-	s.members.Range(func(name string, _ Endpoint) bool {
-		gossip = append(gossip, name)
-		return true
-	})
-	sort.Strings(registry)
-	sort.Strings(gossip)
+	registry, gossip := s.membershipSets()
 
 	if s.metrics != nil {
 		healthy := 0.0
@@ -164,6 +152,32 @@ func (s *LocalPeer) reportMembership(now, lastWarn time.Time) time.Time {
 		return now
 	}
 	return lastWarn
+}
+
+// membershipSets 返回排序、去重后的两套成员名。s.members 已含本节点（启动时 Store 自己），这里按集合处理，
+// 不能再额外加一次本节点。
+func (s *LocalPeer) membershipSets() ([]string, []string) {
+	reg := map[string]struct{}{}
+	if svc, ok := s.serviceRegistry.Get(kit.SERVICE_NAME); ok {
+		for _, c := range svc.GetClients() {
+			reg[c.Name()] = struct{}{}
+		}
+	}
+	gos := map[string]struct{}{s.endpoint.Name(): {}}
+	s.members.Range(func(name string, _ Endpoint) bool {
+		gos[name] = struct{}{}
+		return true
+	})
+	return sortedKeys(reg), sortedKeys(gos)
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func equalStrings(a, b []string) bool {
