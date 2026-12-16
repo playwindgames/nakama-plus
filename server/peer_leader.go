@@ -20,6 +20,9 @@ const (
 	// Grant creates a new lease.
 	// Note: This constant is no longer used as we rely on session's built-in keepalive.
 	PEERLEADER_GRANT_TTL = 10
+
+	// playwind L14 ⑦：关停时等待选举 session 关闭的上限
+	peerLeaderStopTimeout = 2 * time.Second
 )
 
 type PeerLeader struct {
@@ -199,6 +202,20 @@ func (s *PeerLeader) Stop() {
 		}
 		// playwind L14：先 cancel 再关 session——反过来时 Run 循环会看到 session.Done 去重建 session，甚至再次参选
 		s.cancel()
-		_ = s.session.Close()
+		// playwind L14 ⑦：session.Close 撤销租约用的超时是 session TTL（15s），etcd 不可达时关停会卡满 15s
+		// （集成 I8 实测）。这里最多等 peerLeaderStopTimeout；没撤销掉的租约在 TTL 后由 etcd 自行过期，
+		// 选举键随之消失——与进程崩溃时相同。
+		sess := s.session
+		done := make(chan struct{})
+		go func() {
+			_ = sess.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(peerLeaderStopTimeout):
+			s.logger.Warn("Leader election session close timed out; lease will expire on its own",
+				zap.Duration("timeout", peerLeaderStopTimeout))
+		}
 	})
 }
