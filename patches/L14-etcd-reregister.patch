@@ -35,10 +35,52 @@ fix(cluster): L14 关停时选举 session 关闭最多等 2s
 
 session.Close 撤销租约的超时等于 session TTL（15s），etcd 不可达时关停被拖到 21s（集成 I8 实测，
 基线同样如此）。改为最多等 2s，未撤销的租约 TTL 后自行过期，与进程崩溃一致。
-
-
-
-
+diff --git a/scripts/leaderboard/mutate-scheduler-3.40.sh b/scripts/leaderboard/mutate-scheduler-3.40.sh
+index 3852be9a8..2b2e03bd9 100755
+--- a/scripts/leaderboard/mutate-scheduler-3.40.sh
++++ b/scripts/leaderboard/mutate-scheduler-3.40.sh
+@@ -13,10 +13,11 @@ RUN="docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -e GOPATH=/tmp/go \
+   -e GOCACHE=/gocache -e GOMODCACHE=/gomod -e GOTOOLCHAIN=auto \
+   -v $PWD:/src -v nkport-gocache:/gocache -v $GOMOD_DIR:/gomod -w /src golang:1.26"
+ 
+-# 前提：M3 用全文替换 return false，依赖它只有一处。
+-n=$(grep -cE '^\s*return false$' "$F")
++# 前提：M3 只替换「服务注册表取不到」那条 Warn 之后的第一个 return false，依赖这条 Warn 只有一处。
++# （L14 的 R1 在同一函数里又加了一个 return false，不能再全文替换。）
++n=$(grep -c 'Leaderboard scheduler cannot resolve service registry' "$F")
+ if [ "$n" != "1" ]; then
+-  echo "❌ 前提不成立：'return false' 有 $n 处，全文替换会误伤。改用更精确的匹配再跑。"
++  echo "❌ 前提不成立：'cannot resolve service registry' 有 $n 处，M3 的定位会错。"
+   exit 1
+ fi
+ 
+@@ -46,7 +47,7 @@ mutate "M2 第二处 fnCanRun（tournament end 路径）" \
+   '/fnCanRun(callback.id)/,+2d' 'RespectsCanRunTournamentEnd'
+ 
+ mutate "M3 fail-closed 反转（服务注册表取不到时应 return false）" \
+-  's/^\(\s*\)return false$/\1return true/' 'FnCanRunBranches'
++  '/Leaderboard scheduler cannot resolve service registry/,/return false/ s/^\(\s*\)return false$/\1return true/' 'FnCanRunBranches'
+ 
+ # M4：#2538 的守卫。L6 套用后启用。
+ #
+diff --git a/scripts/leaderboard/scheduler-regression.sh b/scripts/leaderboard/scheduler-regression.sh
+index 1f175915d..26d59160f 100755
+--- a/scripts/leaderboard/scheduler-regression.sh
++++ b/scripts/leaderboard/scheduler-regression.sh
+@@ -65,10 +65,11 @@ BUDGET_SEC="${BUDGET_SEC:-30}"
+ # 调度器 Update() 的调用点数量。写死是有意的：检查器**找不到东西**和
+ # **代码没问题**在退出码上长得一样，钉住数量才能让「解析悄悄失效」变成红灯。
+ # 新增合法调用点时，确认它不持锁，然后把这个数和 design.md D3 一起改。
+-# 3.32 时是 12；3.40 重写调度器 + 我方集群加法后为 18。
++# 3.32 时是 12；3.40 重写调度器 + 我方集群加法后为 18；
++# L14 加 peer_reconcile.go onClusterMerged（分裂合回后重载榜单缓存再 Update，不持锁）后为 19。
+ # 这是一道「新增调用点不得悄悄溜进来」的哨兵：数字对不上就红，
+ # 逼人去确认新调用点是否持锁，而不是默认它安全。
+-EXPECT_CALL_SITES="${EXPECT_CALL_SITES:-18}"
++EXPECT_CALL_SITES="${EXPECT_CALL_SITES:-19}"
+ 
+ TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ fail=0
 diff --git a/server/leaderboard_scheduler.go b/server/leaderboard_scheduler.go
 index 29e881175..26bdffe83 100644
 --- a/server/leaderboard_scheduler.go

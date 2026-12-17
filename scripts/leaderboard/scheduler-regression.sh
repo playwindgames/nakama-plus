@@ -65,10 +65,11 @@ BUDGET_SEC="${BUDGET_SEC:-30}"
 # 调度器 Update() 的调用点数量。写死是有意的：检查器**找不到东西**和
 # **代码没问题**在退出码上长得一样，钉住数量才能让「解析悄悄失效」变成红灯。
 # 新增合法调用点时，确认它不持锁，然后把这个数和 design.md D3 一起改。
-# 3.32 时是 12；3.40 重写调度器 + 我方集群加法后为 18。
+# 3.32 时是 12；3.40 重写调度器 + 我方集群加法后为 18；
+# L14 加 peer_reconcile.go onClusterMerged（分裂合回后重载榜单缓存再 Update，不持锁）后为 19。
 # 这是一道「新增调用点不得悄悄溜进来」的哨兵：数字对不上就红，
 # 逼人去确认新调用点是否持锁，而不是默认它安全。
-EXPECT_CALL_SITES="${EXPECT_CALL_SITES:-18}"
+EXPECT_CALL_SITES="${EXPECT_CALL_SITES:-19}"
 
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fail=0
