@@ -10,8 +10,8 @@ import (
 )
 
 func TestBinaryLogQueueSize(t *testing.T) {
-	t.Run("默认 16（= 原来写死的值，零行为变化）", func(t *testing.T) {
-		if got := NewPeerConfig().binaryLogQueueSize(); got != 16 {
+	t.Run("默认 4096（L15 从 16 调大）", func(t *testing.T) {
+		if got := NewPeerConfig().binaryLogQueueSize(); got != 4096 {
 			t.Fatalf("got %d", got)
 		}
 	})
@@ -25,7 +25,7 @@ func TestBinaryLogQueueSize(t *testing.T) {
 	t.Run("非正数回落到默认", func(t *testing.T) {
 		c := NewPeerConfig()
 		c.BinaryLogQueueSize = -1
-		if got := c.binaryLogQueueSize(); got != 16 {
+		if got := c.binaryLogQueueSize(); got != 4096 {
 			t.Fatalf("got %d", got)
 		}
 	})

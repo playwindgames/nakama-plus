@@ -133,6 +133,8 @@ type (
 		binaryLogDropped       atomic.Int64 // playwind L12：发送队列满被丢弃的累计数
 		incomingDropped        atomic.Int64 // playwind L15：接收入口满被丢弃的累计数
 		incomingDropWarnAt     atomic.Int64 // playwind L15：上次 Warn 的 unix 秒
+		binaryLogSkipped       atomic.Int64 // playwind L15：乱序到达被跳过的日志累计数
+		binaryLogSkipWarnAt    atomic.Int64 // playwind L15：上次 Warn 的 unix 秒
 		wk                     *worker.WorkerPool
 		protojsonMarshaler     *protojson.MarshalOptions
 		protojsonUnmarshaler   *protojson.UnmarshalOptions

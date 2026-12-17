@@ -330,7 +330,7 @@ func TestL15RetransmitMultDefault(t *testing.T) {
 }
 
 func TestL15PeerSendQueueSize(t *testing.T) {
-	if got := NewPeerConfig().peerSendQueueSize(); got != 256 {
+	if got := NewPeerConfig().peerSendQueueSize(); got != 4096 {
 		t.Fatalf("default = %d", got)
 	}
 	c := NewPeerConfig()
@@ -397,5 +397,26 @@ func TestL15ReceiveUpdateTrack(t *testing.T) {
 	}
 	if ps[0].Meta.Status != "new" || ps[0].ID.Node != "n1" {
 		t.Fatalf("after UpdateTrack: status=%q node=%q, want new/n1", ps[0].Meta.Status, ps[0].ID.Node)
+	}
+}
+
+// ---------- U9：乱序跳过计数 + 限频 Warn ----------
+
+func TestL15SkipCountedAndRateLimited(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	s := &LocalPeer{logger: zap.New(core), endpoint: &fakeEndpoint{name: "n0"}, binaryLog: NewLocalBinaryLog(zap.NewNop(), "n0")}
+	s.binaryLog.SetVersionByNode("n1", 100)
+	for i := 0; i < 5; i++ {
+		s.handleBinaryLog(&pb.BinaryLog{Node: "n1", Version: int64(90 + i), Payload: &pb.BinaryLog_PartyClose{PartyClose: "p"}})
+	}
+	if got := s.binaryLogSkipped.Load(); got != 5 {
+		t.Fatalf("skipped = %d, want 5", got)
+	}
+	entries := logs.FilterMessage("Skipped out-of-order binary log; full state sync will repair").All()
+	if len(entries) != 1 {
+		t.Fatalf("warn logs = %d, want 1 (rate limited)", len(entries))
+	}
+	if got := s.binaryLog.GetVersionByNode("n1"); got != 100 {
+		t.Fatalf("version moved to %d on skip", got)
 	}
 }

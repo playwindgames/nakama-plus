@@ -22,7 +22,7 @@ type (
 		RetransmitMult      int                     `yaml:"retransmit_mult" json:"retransmit_mult" usage:"retransmit_mult is the multiplier used to determine the maximum number of retransmissions attempted, Default value is 4 (memberlist default)"`
 		MaxGossipPacketSize int                     `yaml:"max_gossip_packet_size" json:"max_gossip_packet_size" usage:"max_gossip_packet_size Maximum number of bytes that memberlist will put in a packet (this will be for UDP packets by default with a NetTransport), Default value is 1400"`
 		BroadcastQueueSize  int                     `yaml:"broadcast_queue_size" json:"broadcast_queue_size" usage:"broadcast message queue size"`
-		BinaryLogQueueSize  int                     `yaml:"binary_log_queue_size" json:"binary_log_queue_size" usage:"Capacity of the outgoing binary log queue; messages are dropped (and counted) when full. Default 16."`
+		BinaryLogQueueSize  int                     `yaml:"binary_log_queue_size" json:"binary_log_queue_size" usage:"Capacity of the outgoing binary log queue; messages are dropped (and counted) when full. Default 4096."`
 		Members             []string                `yaml:"members" json:"members" usage:""`
 		SecretKey           string                  `yaml:"secret_key" json:"secretKey" usage:" SecretKey is used to initialize the primary encryption key in a keyring.The value should be either 16, 24, or 32 bytes to select AES-128,AES-192, or AES-256."`
 		Etcd                *kit.EtcdClientv3Config `yaml:"etcd" json:"etcd" usage:"Etcd config"`
@@ -36,7 +36,7 @@ type (
 		RegistryRemovalGraceSec int `yaml:"registry_removal_grace_sec" json:"registry_removal_grace_sec" usage:"Seconds a node must stay absent from the etcd registry (while still alive in memberlist) before it is removed from the local service registry. Prevents nodes from disagreeing on leaderboard callback ownership while etcd recovers. Default 30."`
 
 		// playwind L15
-		PeerSendQueueSize int `yaml:"peer_send_queue_size" json:"peer_send_queue_size" usage:"Capacity of the per-node outgoing queue for directly sent binary logs; messages to that node are dropped (and counted) when full. Default 256."`
+		PeerSendQueueSize int `yaml:"peer_send_queue_size" json:"peer_send_queue_size" usage:"Capacity of the per-node outgoing queue for directly sent binary logs; messages to that node are dropped (and counted) when full. Default 4096."`
 	}
 )
 
@@ -139,7 +139,8 @@ func toMemberlistConfig(s Peer, name string, c *PeerConfig) *memberlist.Config {
 }
 
 // playwind L12：binary log 发送队列容量。默认 16 = 原来写死的值（零行为变化），由项目配置显式调大（U8）。
-const defaultBinaryLogQueueSize = 16
+// playwind L15：16 → 4096。直发后连接潮时 16 很快溢出（实测 50 人同时连入即丢 10 条）
+const defaultBinaryLogQueueSize = 4096
 
 // playwind L15：memberlist 与 binary log 队列共用的重传系数；未配置时用 memberlist 默认值（4），不能是 0
 func (c *PeerConfig) retransmitMult() int {
@@ -150,7 +151,7 @@ func (c *PeerConfig) retransmitMult() int {
 }
 
 // playwind L15
-const defaultPeerSendQueueSize = 256
+const defaultPeerSendQueueSize = 4096
 
 func (c *PeerConfig) peerSendQueueSize() int {
 	if c == nil || c.PeerSendQueueSize <= 0 {

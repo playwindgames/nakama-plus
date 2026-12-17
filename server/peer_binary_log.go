@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -74,6 +75,16 @@ func (s *LocalPeer) handleBinaryLog(v *pb.BinaryLog) {
 
 	if lastVersion := s.binaryLog.GetVersionByNode(v.Node); lastVersion >= v.Version {
 		s.logger.Debug("Skip log", append(logFields, zap.Int64("lastVersion", lastVersion))...)
+		// playwind L15：乱序到达的旧日志被跳过（U1 第二步未做，靠 L11 全量同步补回）；计数 + 每分钟最多一条 Warn，供线上观测频率
+		skipped := s.binaryLogSkipped.Add(1)
+		now := time.Now().Unix()
+		if prev := s.binaryLogSkipWarnAt.Load(); now-prev >= 60 && s.binaryLogSkipWarnAt.CompareAndSwap(prev, now) {
+			s.logger.Warn("Skipped out-of-order binary log; full state sync will repair",
+				append(logFields,
+					zap.Int64("lastVersion", lastVersion),
+					zap.String("payload", fmt.Sprintf("%T", v.Payload)),
+					zap.Int64("skipped_total", skipped))...)
+		}
 		return
 	}
 
