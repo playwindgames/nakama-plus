@@ -131,11 +131,11 @@ func TestP28_S2_EndedTournamentHidesLiveExpiry(t *testing.T) {
 
 	liveExpiry := hourly.Next(time.Unix(tournamentEnd, 0).UTC()).UTC().Unix()
 
-	_, expiryTs, _, expiryIds := ls.computeNext(time.Unix(tournamentEnd-1, 0).UTC())
+	_, expiryTs, _, expiryIds := ls.computeNext(tournamentEnd - 1)
 	assert.Equal(t, tournamentEnd, expiryTs)
 	assert.Equal(t, []string{"ending-tournament"}, expiryIds)
 
-	_, expiryTs, _, expiryIds = ls.computeNext(time.Unix(tournamentEnd, 0).UTC())
+	_, expiryTs, _, expiryIds = ls.computeNext(tournamentEnd)
 	assert.Equal(t, liveExpiry, expiryTs)
 	assert.Equal(t, []string{"hourly-leaderboard"}, expiryIds)
 }
@@ -153,7 +153,7 @@ func TestP28_S2_EndedTournamentHidesSuccessorExpiry(t *testing.T) {
 		},
 	}
 
-	endActiveTs, expiryTs, endActiveIds, expiryIds := ls.computeNext(time.Unix(day1End, 0).UTC())
+	endActiveTs, expiryTs, endActiveIds, expiryIds := ls.computeNext(day1End)
 
 	assert.Equal(t, day2End, endActiveTs)
 	assert.Equal(t, []string{"day-2"}, endActiveIds)

@@ -67,9 +67,10 @@ BUDGET_SEC="${BUDGET_SEC:-30}"
 # 新增合法调用点时，确认它不持锁，然后把这个数和 design.md D3 一起改。
 # 3.32 时是 12；3.40 重写调度器 + 我方集群加法后为 18；
 # L14 加 peer_reconcile.go onClusterMerged（分裂合回后重载榜单缓存再 Update，不持锁）后为 19。
+# L16 移植上游 #2570 的测试（leaderboard_scheduler_test.go 直接调 ls.Update()，不持锁）后为 20。
 # 这是一道「新增调用点不得悄悄溜进来」的哨兵：数字对不上就红，
 # 逼人去确认新调用点是否持锁，而不是默认它安全。
-EXPECT_CALL_SITES="${EXPECT_CALL_SITES:-19}"
+EXPECT_CALL_SITES="${EXPECT_CALL_SITES:-20}"
 
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fail=0
