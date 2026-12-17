@@ -20,6 +20,9 @@ const (
 	// Grant creates a new lease.
 	// Note: This constant is no longer used as we rely on session's built-in keepalive.
 	PEERLEADER_GRANT_TTL = 10
+
+	// playwind L14 ⑦：关停时等待选举 session 关闭的上限
+	peerLeaderStopTimeout = 2 * time.Second
 )
 
 type PeerLeader struct {
@@ -30,10 +33,12 @@ type PeerLeader struct {
 	election    *concurrency.Election
 	etcdClient  *kit.EtcdClientV3
 	electionKey string
-	once        sync.Once
+	// playwind L14 ③：元数据（leader 标记）变化时通知注册组件，由它用当前租约重写注册值
+	onMetadataChanged func()
+	once              sync.Once
 }
 
-func NewPeerLeader(ctx context.Context, logger *zap.Logger, etcdClient *kit.EtcdClientV3) (*PeerLeader, error) {
+func NewPeerLeader(ctx context.Context, logger *zap.Logger, etcdClient *kit.EtcdClientV3, onMetadataChanged func()) (*PeerLeader, error) {
 	session, err := concurrency.NewSession(etcdClient.GetClient(), concurrency.WithTTL(PEERLEADER_SESSION_TTL))
 	if err != nil {
 		return nil, err
@@ -55,6 +60,8 @@ func NewPeerLeader(ctx context.Context, logger *zap.Logger, etcdClient *kit.Etcd
 		election:    election,
 		electionKey: electionKey,
 		etcdClient:  etcdClient,
+
+		onMetadataChanged: onMetadataChanged,
 	}, nil
 }
 
@@ -179,19 +186,10 @@ func (s *PeerLeader) reconnect() {
 }
 
 func (s *PeerLeader) update(endpoint Endpoint, memberlist *memberlist.Memberlist) {
-	md, err := endpoint.MarshalJSON()
-	if err != nil {
-		s.logger.Warn("Failed to marshal metadata", zap.Error(err))
-		return
-	}
-
-	if s.etcdClient == nil {
-		s.logger.Error("etcdClient is nil, cannot Update metadata", zap.String("node", endpoint.Name()))
-		return
-	}
-
-	if err := s.etcdClient.Update(endpoint.Name(), string(md)); err != nil {
-		s.logger.Warn("Failed to update service", zap.Error(err))
+	// playwind L14 ③：原来在这里用 kit 的 Update（旧租约 ID）直接写 etcd，租约丢失后报
+	// requested lease not found；现在交给注册组件用当前租约写（值在它那里按此刻的 endpoint 序列化）。
+	if s.onMetadataChanged != nil {
+		s.onMetadataChanged()
 	}
 
 	memberlist.UpdateNode(time.Second)
@@ -202,7 +200,22 @@ func (s *PeerLeader) Stop() {
 		if s.cancel == nil {
 			return
 		}
-		_ = s.session.Close()
+		// playwind L14：先 cancel 再关 session——反过来时 Run 循环会看到 session.Done 去重建 session，甚至再次参选
 		s.cancel()
+		// playwind L14 ⑦：session.Close 撤销租约用的超时是 session TTL（15s），etcd 不可达时关停会卡满 15s
+		// （集成 I8 实测）。这里最多等 peerLeaderStopTimeout；没撤销掉的租约在 TTL 后由 etcd 自行过期，
+		// 选举键随之消失——与进程崩溃时相同。
+		sess := s.session
+		done := make(chan struct{})
+		go func() {
+			_ = sess.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(peerLeaderStopTimeout):
+			s.logger.Warn("Leader election session close timed out; lease will expire on its own",
+				zap.Duration("timeout", peerLeaderStopTimeout))
+		}
 	})
 }

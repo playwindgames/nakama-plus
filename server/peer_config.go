@@ -31,6 +31,9 @@ type (
 		Grpc                *kit.GrpcConfig         `yaml:"grpc" json:"grpc" usage:"grpc client setting"`
 		LeaderElection      bool                    `yaml:"leader_election" json:"leader_election" usage:"leader_election participates in the Leader election, default is True."`
 		Cache               *PeerCacherConfig       `yaml:"cache" json:"cache" usage:"Cache config"`
+
+		// playwind L14 R2
+		RegistryRemovalGraceSec int `yaml:"registry_removal_grace_sec" json:"registry_removal_grace_sec" usage:"Seconds a node must stay absent from the etcd registry (while still alive in memberlist) before it is removed from the local service registry. Prevents nodes from disagreeing on leaderboard callback ownership while etcd recovers. Default 30."`
 	}
 )
 
@@ -59,6 +62,9 @@ func (c *PeerConfig) Clone() *PeerConfig {
 		Members:             make([]string, len(c.Members)),
 		SecretKey:           c.SecretKey,
 		LeaderElection:      c.LeaderElection,
+
+		// playwind L14
+		RegistryRemovalGraceSec: c.RegistryRemovalGraceSec,
 	}
 
 	copy(newConfig.Members, c.Members)
