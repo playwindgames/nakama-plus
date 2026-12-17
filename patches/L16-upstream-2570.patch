@@ -1,0 +1,409 @@
+L16-upstream-2570 —— 见同名提交说明（b37b7ac84）；上游 heroiclabs/nakama c1b25da8c（#2570）：
+
+fix(scheduler): L16 移植上游 #2570（heroiclabs c1b25da8c）——调度器不再跳过重置 / 结束回调
+
+- 按「已看到的时刻」推进（lastSeenTs），不再用 Update() 时的当前时间重算：
+  Update() 撞上到期时刻时原来会跳过这一期；暂停期间到期的仍跳过（上游语义）
+- 计算下一期时不早于榜的创建时间；带重置周期的锦标赛从开始时间起算（第一期不再漏）
+- 手工合并：保留 L5 的定时器侧 Debug 日志（expiry_in 改用 time.Until）；L14 R1 不在此函数
+- 测试：上游 4 条（路径改为本仓模块路径；Runtime 补 peer，L5 钩子会读）；
+  probe_340_p28_test 随 computeNext 签名改为 int64
+
+
+diff --git a/server/leaderboard_scheduler.go b/server/leaderboard_scheduler.go
+index 26bdffe83..2fda897c4 100644
+--- a/server/leaderboard_scheduler.go
++++ b/server/leaderboard_scheduler.go
+@@ -194,7 +194,9 @@ func (ls *LocalLeaderboardScheduler) Update() {
+ }
+ 
+ func (ls *LocalLeaderboardScheduler) scheduleLoop() {
+-	var lastFireUnix int64
++	// playwind L16（移植上游 #2570 c1b25da8c）：按「已看到的时刻」推进，而不是按 Update() 时的当前时间重算，
++	// 原来 Update() 恰好撞上到期时刻会跳过这一期回调；开始时间在未来的锦标赛第一期也不会触发。
++	lastSeenTs := time.Now().UTC().Unix()
+ 	for {
+ 		// While paused, block until a signal arrives.
+ 		if ls.active.Load() == 0 {
+@@ -203,22 +205,12 @@ func (ls *LocalLeaderboardScheduler) scheduleLoop() {
+ 				return
+ 			case <-ls.updateCh:
+ 			}
++			// Hooks that came due while paused are skipped.
++			lastSeenTs = max(lastSeenTs, time.Now().UTC().Unix())
+ 			continue
+ 		}
+ 
+-		now := time.Now().UTC()
+-		endActiveTs, expiryTs, endActiveIds, expiryIds := ls.computeNext(now)
+-
+-		// Filter out any events already processed in a previous iteration to
+-		// guard against re-queuing hooks within the same second as the last fire.
+-		if endActiveTs > 0 && endActiveTs <= lastFireUnix {
+-			endActiveTs = -1
+-			endActiveIds = nil
+-		}
+-		if expiryTs > 0 && expiryTs <= lastFireUnix {
+-			expiryTs = -1
+-			expiryIds = nil
+-		}
++		endActiveTs, expiryTs, endActiveIds, expiryIds := ls.computeNext(lastSeenTs)
+ 
+ 		// Pick the earlier of the two deadlines as the next wake time.
+ 		wakeTs := int64(-1)
+@@ -245,7 +237,7 @@ func (ls *LocalLeaderboardScheduler) scheduleLoop() {
+ 			zap.Strings("end_active_ids", endActiveIds),
+ 			zap.Int64("expiry_ts", expiryTs),
+ 			zap.Strings("expiry_ids", expiryIds),
+-			zap.Duration("expiry_in", time.Unix(expiryTs, 0).UTC().Sub(now)),
++			zap.Duration("expiry_in", time.Until(time.Unix(expiryTs, 0).UTC())),
+ 		)
+ 
+ 		if wakeTs < 0 {
+@@ -254,14 +246,15 @@ func (ls *LocalLeaderboardScheduler) scheduleLoop() {
+ 			case <-ls.ctx.Done():
+ 				return
+ 			case <-ls.updateCh:
++				// Nothing was due as of the last computation, so skip deadlines before now that belong to
++				// leaderboards created or updated since.
++				lastSeenTs = max(lastSeenTs, time.Now().UTC().Unix())
+ 				continue
+ 			}
+ 		}
+ 
+-		delay := time.Unix(wakeTs, 0).UTC().Sub(now)
+-		if delay < 0 {
+-			delay = 0
+-		}
++		wakeTime := time.Unix(wakeTs, 0).UTC()
++		delay := max(time.Until(wakeTime), 0)
+ 
+ 		timer := time.NewTimer(delay)
+ 		select {
+@@ -270,42 +263,34 @@ func (ls *LocalLeaderboardScheduler) scheduleLoop() {
+ 			return
+ 
+ 		case <-ls.updateCh:
+-			// Update() called while waiting for next hook execution, recompute schedules.
+-			select {
+-			case t := <-timer.C:
+-				// Timer fired at the same time as an Update() call, process hooks.
+-				lastFireUnix = t.Unix()
+-				ls.processHooks(t, endActiveTs, expiryTs, endActiveIds, expiryIds)
+-			default:
+-				// Update() was called, stop timer and recalculate new wake time.
+-				timer.Stop()
+-			}
+-		case t := <-timer.C:
+-			lastFireUnix = t.Unix()
+-			ls.processHooks(t, endActiveTs, expiryTs, endActiveIds, expiryIds)
++			// Update() called while waiting for next hook execution, stop timer and recalculate new wake time.
++			timer.Stop()
++			// Nothing was due before the wake time, so advance the last seen time up to now, but not past the wake time.
++			lastSeenTs = max(lastSeenTs, min(time.Now().UTC().Unix(), wakeTs-1))
++		case <-timer.C:
++			ls.processHooks(wakeTs, endActiveTs, expiryTs, endActiveIds, expiryIds)
++			lastSeenTs = wakeTs
+ 		}
+ 	}
+ }
+ 
+-func (ls *LocalLeaderboardScheduler) processHooks(ts time.Time, endActiveTs, expiryTs int64, endActiveIds, expiryIds []string) {
++func (ls *LocalLeaderboardScheduler) processHooks(ts int64, endActiveTs, expiryTs int64, endActiveIds, expiryIds []string) {
+ 	if ls.active.Load() != 1 {
+ 		return
+ 	}
+ 
+-	fireUnix := ts.Unix()
+-	if endActiveTs > 0 && endActiveTs <= fireUnix {
++	if endActiveTs > 0 && endActiveTs <= ts {
+ 		ls.processEndActive(time.Unix(endActiveTs, 0).UTC(), endActiveIds)
+ 	}
+-	if expiryTs > 0 && expiryTs <= fireUnix {
++	if expiryTs > 0 && expiryTs <= ts {
+ 		ls.rankCache.TrimExpired(expiryTs)
+ 		ls.processExpiry(time.Unix(expiryTs, 0).UTC(), expiryIds)
+ 	}
+ }
+ 
+-func (ls *LocalLeaderboardScheduler) computeNext(now time.Time) (endActiveTs, expiryTs int64, endActiveIds []string, expiryIds []string) {
++func (ls *LocalLeaderboardScheduler) computeNext(now int64) (endActiveTs, expiryTs int64, endActiveIds []string, expiryIds []string) {
+ 	endActiveTs = -1
+ 	expiryTs = -1
+-	nowUnix := now.Unix()
+ 
+ 	var cursor *LeaderboardAllCursor
+ 	for {
+@@ -313,15 +298,22 @@ func (ls *LocalLeaderboardScheduler) computeNext(now time.Time) (endActiveTs, ex
+ 		leaderboards, _, cursor = ls.cache.ListAll(1_000, false, cursor)
+ 
+ 		for _, l := range leaderboards {
++			// Never look before the leaderboard existed.
++			fromUnix := max(now, l.CreateTime)
++
+ 			if l.IsTournament() {
+-				_, endActive, expiry := calculateTournamentDeadlines(l.StartTime, l.EndTime, int64(l.Duration), l.ResetSchedule, now)
++				if l.ResetSchedule != nil {
++					// Look from the start at the earliest, or the first cycle is missed; only tournaments with a reset schedule depend on this time.
++					fromUnix = max(fromUnix, l.StartTime)
++				}
++				_, endActive, expiry := calculateTournamentDeadlines(l.StartTime, l.EndTime, int64(l.Duration), l.ResetSchedule, time.Unix(fromUnix, 0).UTC())
+ 
+-				if l.EndTime > 0 && l.EndTime < nowUnix {
++				if l.EndTime > 0 && l.EndTime < fromUnix {
+ 					// Tournament has ended permanently.
+ 					continue
+ 				}
+ 
+-				if endActive > 0 && nowUnix < endActive {
++				if endActive > 0 && fromUnix < endActive {
+ 					if endActiveTs < 0 || endActive < endActiveTs {
+ 						endActiveTs = endActive
+ 						endActiveIds = []string{l.Id}
+@@ -330,7 +322,7 @@ func (ls *LocalLeaderboardScheduler) computeNext(now time.Time) (endActiveTs, ex
+ 					}
+ 				}
+ 
+-				if expiry > 0 && nowUnix < expiry {
++				if expiry > 0 && fromUnix < expiry {
+ 					if expiryTs < 0 || expiry < expiryTs {
+ 						expiryTs = expiry
+ 						expiryIds = []string{l.Id}
+@@ -341,7 +333,7 @@ func (ls *LocalLeaderboardScheduler) computeNext(now time.Time) (endActiveTs, ex
+ 			} else {
+ 				// Leaderboards don't end, only check for expiry.
+ 				if l.ResetSchedule != nil {
+-					expiry := l.ResetSchedule.Next(now).UTC().Unix()
++					expiry := l.ResetSchedule.Next(time.Unix(fromUnix, 0).UTC()).UTC().Unix()
+ 					if expiryTs < 0 || expiry < expiryTs {
+ 						expiryTs = expiry
+ 						expiryIds = []string{l.Id}
+diff --git a/server/leaderboard_scheduler_test.go b/server/leaderboard_scheduler_test.go
+index 0c8e34ec2..97afa70d2 100644
+--- a/server/leaderboard_scheduler_test.go
++++ b/server/leaderboard_scheduler_test.go
+@@ -2,6 +2,8 @@ package server
+ 
+ import (
+ 	"context"
++	"runtime"
++	"sync"
+ 	"testing"
+ 	"time"
+ 
+@@ -10,6 +12,7 @@ import (
+ 	"github.com/doublemo/nakama-plus/v3/internal/cronexpr"
+ 	"github.com/stretchr/testify/assert"
+ 	"go.uber.org/atomic"
++	"go.uber.org/zap"
+ )
+ 
+ func TestLeaderboardSchedulerEndedTournamentHidesLiveExpiry(t *testing.T) {
+@@ -33,13 +36,13 @@ func TestLeaderboardSchedulerEndedTournamentHidesLiveExpiry(t *testing.T) {
+ 	liveExpiry := hourly.Next(time.Unix(tournamentEnd, 0).UTC()).UTC().Unix()
+ 
+ 	// A second before the boundary the tournament's final expiry is legitimately the next deadline.
+-	_, expiryTs, _, expiryIds := ls.computeNext(time.Unix(tournamentEnd-1, 0).UTC())
++	_, expiryTs, _, expiryIds := ls.computeNext(tournamentEnd - 1)
+ 	assert.Equal(t, tournamentEnd, expiryTs)
+ 	assert.Equal(t, []string{"ending-tournament"}, expiryIds)
+ 
+ 	// scheduleLoop fires at tournamentEnd then recomputes inside the same second, where the ended
+ 	// tournament must drop out or it wins the earliest-deadline reduction and hides every live expiry.
+-	_, expiryTs, _, expiryIds = ls.computeNext(time.Unix(tournamentEnd, 0).UTC())
++	_, expiryTs, _, expiryIds = ls.computeNext(tournamentEnd)
+ 	assert.Equal(t, liveExpiry, expiryTs)
+ 	assert.Equal(t, []string{"hourly-leaderboard"}, expiryIds)
+ }
+@@ -59,16 +62,162 @@ func TestLeaderboardSchedulerEndedTournamentHidesSuccessorExpiry(t *testing.T) {
+ 	}
+ 
+ 	// scheduleLoop fires both hooks at day1End, then recomputes inside that same second.
+-	endActiveTs, expiryTs, endActiveIds, expiryIds := ls.computeNext(time.Unix(day1End, 0).UTC())
++	endActiveTs, expiryTs, endActiveIds, expiryIds := ls.computeNext(day1End)
+ 
+ 	assert.Equal(t, day2End, endActiveTs)
+ 	assert.Equal(t, []string{"day-2"}, endActiveIds)
+ 
+-	// day-1's stale expiry must not win, or lastFireUnix filters it to -1 and day-2's reset hook never fires.
++	// day-1's stale expiry must not win, or it is due again on every pass and day-2's reset hook never fires.
+ 	assert.Equal(t, day2End, expiryTs)
+ 	assert.Equal(t, []string{"day-2"}, expiryIds)
+ }
+ 
++func TestLeaderboardSchedulerSkipsDeadlinesBeforeCreation(t *testing.T) {
++	from := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC).Unix()
++
++	minutely := cronexpr.MustParse("* * * * *")
++	hourly := cronexpr.MustParse("0 * * * *")
++
++	ls := &LocalLeaderboardScheduler{
++		cache: &LocalLeaderboardCache{
++			allList: []*Leaderboard{
++				// Created at 12:01:30, after its 12:01 reset.
++				{Id: "minutely-leaderboard", ResetScheduleStr: "* * * * *", ResetSchedule: minutely, CreateTime: from + 90},
++				// Created at 12:33:20, after its 12:30 end.
++				{Id: "hourly-tournament", ResetScheduleStr: "0 * * * *", ResetSchedule: hourly, Duration: 1800, StartTime: from - 86400, CreateTime: from + 2000},
++			},
++		},
++	}
++
++	// The loop computes from where it last looked, which can be before a leaderboard was created.
++	endActiveTs, expiryTs, _, expiryIds := ls.computeNext(from)
++	assert.Equal(t, int64(-1), endActiveTs)
++	assert.Equal(t, from+120, expiryTs)
++	assert.Equal(t, []string{"minutely-leaderboard"}, expiryIds)
++}
++
++func TestLeaderboardSchedulerFindsFirstCycleBeforeStart(t *testing.T) {
++	friday := time.Date(2026, 10, 30, 0, 0, 0, 0, time.UTC).Unix()
++	monday := friday + 3*86400
++
++	weekly := cronexpr.MustParse("0 0 * * 1")
++
++	ls := &LocalLeaderboardScheduler{
++		cache: &LocalLeaderboardCache{
++			allList: []*Leaderboard{
++				// Starts on a reset tick, which calculateTournamentDeadlines skips when asked before the start.
++				{Id: "weekly", ResetScheduleStr: "0 0 * * 1", ResetSchedule: weekly, Duration: 86400, StartTime: monday, CreateTime: friday},
++			},
++		},
++	}
++
++	endActiveTs, expiryTs, _, _ := ls.computeNext(friday)
++	assert.Equal(t, monday+86400, endActiveTs)
++	assert.Equal(t, monday+7*86400, expiryTs)
++
++	// Starts as an active period ends, so its first cycle is empty: no end hook at the start, only the reset after it.
++	ls = &LocalLeaderboardScheduler{
++		cache: &LocalLeaderboardCache{
++			allList: []*Leaderboard{
++				{Id: "empty-first-cycle", ResetScheduleStr: "0 * * * *", ResetSchedule: cronexpr.MustParse("0 * * * *"), Duration: 1800, StartTime: monday + 1800, CreateTime: friday},
++			},
++		},
++	}
++
++	endActiveTs, expiryTs, _, _ = ls.computeNext(friday)
++	assert.Equal(t, int64(-1), endActiveTs)
++	assert.Equal(t, monday+3600, expiryTs)
++
++	// Without a reset schedule the start is ignored, so end_time == start_time still ends and resets at its start.
++	ls = &LocalLeaderboardScheduler{
++		cache: &LocalLeaderboardCache{
++			allList: []*Leaderboard{
++				{Id: "zero-length", Duration: 3600, StartTime: monday, EndTime: monday, CreateTime: friday},
++			},
++		},
++	}
++
++	endActiveTs, expiryTs, _, _ = ls.computeNext(friday)
++	assert.Equal(t, monday, endActiveTs)
++	assert.Equal(t, monday, expiryTs)
++}
++
++func TestLeaderboardSchedulerFiresEveryResetDuringUpdates(t *testing.T) {
++	expr := cronexpr.MustParse("* * * * * * *")
++	lb := &Leaderboard{Id: "every-second", ResetScheduleStr: "* * * * * * *", ResetSchedule: expr}
++	cache := &LocalLeaderboardCache{leaderboards: map[string]*Leaderboard{lb.Id: lb}, allList: []*Leaderboard{lb}}
++
++	var mu sync.Mutex
++	fired := make(map[int64]int)
++	rt := &Runtime{leaderboardResetFunction: func(ctx context.Context, leaderboard *api.Leaderboard, reset int64) error {
++		mu.Lock()
++		fired[reset]++
++		mu.Unlock()
++		return nil
++	}, peer: &atomic.Value{}} // playwind L16：本仓 Runtime 带集群 peer（L5 钩子会读），零值会 panic
++
++	// One worker: each callback calls cronexpr.Last, which writes to the shared schedule and trips -race across workers.
++	config := NewConfig(zap.NewNop())
++	config.GetLeaderboard().CallbackQueueWorkers = 1
++	ls := NewLocalLeaderboardScheduler(zap.NewNop(), nil, config, cache, &LocalLeaderboardRankCache{})
++	ls.Start(rt)
++	t.Cleanup(ls.Stop)
++
++	// Constant Update() calls keep stopping the timer just before it fires.
++	start := time.Now()
++	for time.Since(start) < 4*time.Second {
++		ls.Update()
++		runtime.Gosched()
++	}
++	end := time.Now()
++	time.Sleep(500 * time.Millisecond)
++
++	mu.Lock()
++	defer mu.Unlock()
++	for boundary := expr.Next(start.Add(time.Second)); !boundary.After(end); boundary = expr.Next(boundary) {
++		assert.Equal(t, 1, fired[boundary.Unix()], "reset at %v", boundary)
++	}
++	for reset, count := range fired {
++		assert.Equal(t, 1, count, "reset at %v", time.Unix(reset, 0))
++	}
++}
++
++func TestLeaderboardSchedulerSkipsResetsWhilePaused(t *testing.T) {
++	expr := cronexpr.MustParse("* * * * * * *")
++	lb := &Leaderboard{Id: "every-second", ResetScheduleStr: "* * * * * * *", ResetSchedule: expr}
++	cache := &LocalLeaderboardCache{leaderboards: map[string]*Leaderboard{lb.Id: lb}, allList: []*Leaderboard{lb}}
++
++	var mu sync.Mutex
++	fired := make(map[int64]int)
++	rt := &Runtime{leaderboardResetFunction: func(ctx context.Context, leaderboard *api.Leaderboard, reset int64) error {
++		mu.Lock()
++		fired[reset]++
++		mu.Unlock()
++		return nil
++	}, peer: &atomic.Value{}} // playwind L16：本仓 Runtime 带集群 peer（L5 钩子会读），零值会 panic
++
++	// One worker: each callback calls cronexpr.Last, which writes to the shared schedule and trips -race across workers.
++	config := NewConfig(zap.NewNop())
++	config.GetLeaderboard().CallbackQueueWorkers = 1
++	ls := NewLocalLeaderboardScheduler(zap.NewNop(), nil, config, cache, &LocalLeaderboardRankCache{})
++	ls.Start(rt)
++	t.Cleanup(ls.Stop)
++
++	// Paused across exactly one boundary: it is skipped, not fired late on resume.
++	boundary := time.Now().Truncate(time.Second).Add(time.Second)
++	time.Sleep(time.Until(boundary.Add(200 * time.Millisecond)))
++	ls.Pause()
++	time.Sleep(time.Until(boundary.Add(1500 * time.Millisecond)))
++	ls.Resume()
++	time.Sleep(time.Until(boundary.Add(4700 * time.Millisecond)))
++
++	mu.Lock()
++	defer mu.Unlock()
++	paused := boundary.Unix() + 1
++	assert.Zero(t, fired[paused])
++	assert.NotZero(t, fired[paused+1]+fired[paused+2]+fired[paused+3])
++}
++
+ func TestLeaderboardScheduler(t *testing.T) {
+ 	t.Skip("auxiliary test for scheduling logic, but too finicky to be part of the test suite")
+ 	db := NewDB(t)
+diff --git a/server/probe_340_p28_test.go b/server/probe_340_p28_test.go
+index 21fe10006..960c15e1d 100644
+--- a/server/probe_340_p28_test.go
++++ b/server/probe_340_p28_test.go
+@@ -131,11 +131,11 @@ func TestP28_S2_EndedTournamentHidesLiveExpiry(t *testing.T) {
+ 
+ 	liveExpiry := hourly.Next(time.Unix(tournamentEnd, 0).UTC()).UTC().Unix()
+ 
+-	_, expiryTs, _, expiryIds := ls.computeNext(time.Unix(tournamentEnd-1, 0).UTC())
++	_, expiryTs, _, expiryIds := ls.computeNext(tournamentEnd - 1)
+ 	assert.Equal(t, tournamentEnd, expiryTs)
+ 	assert.Equal(t, []string{"ending-tournament"}, expiryIds)
+ 
+-	_, expiryTs, _, expiryIds = ls.computeNext(time.Unix(tournamentEnd, 0).UTC())
++	_, expiryTs, _, expiryIds = ls.computeNext(tournamentEnd)
+ 	assert.Equal(t, liveExpiry, expiryTs)
+ 	assert.Equal(t, []string{"hourly-leaderboard"}, expiryIds)
+ }
+@@ -153,7 +153,7 @@ func TestP28_S2_EndedTournamentHidesSuccessorExpiry(t *testing.T) {
+ 		},
+ 	}
+ 
+-	endActiveTs, expiryTs, endActiveIds, expiryIds := ls.computeNext(time.Unix(day1End, 0).UTC())
++	endActiveTs, expiryTs, endActiveIds, expiryIds := ls.computeNext(day1End)
+ 
+ 	assert.Equal(t, day2End, endActiveTs)
+ 	assert.Equal(t, []string{"day-2"}, endActiveIds)
