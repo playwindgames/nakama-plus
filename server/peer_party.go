@@ -16,14 +16,14 @@ func (s *LocalPeer) PartyCreate(entry *PartyIndexEntry) {
 	s.BinaryLogBroadcast(&pb.BinaryLog{
 		Node:    s.endpoint.Name(),
 		Payload: &pb.BinaryLog_PartyCreate{PartyCreate: partyIndex2pb(entry)},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 
 func (s *LocalPeer) PartyClose(id string) {
 	s.BinaryLogBroadcast(&pb.BinaryLog{
 		Node:    s.endpoint.Name(),
 		Payload: &pb.BinaryLog_PartyClose{PartyClose: id},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 
 func (p *LocalPartyRegistry) handleFromRemotePartyCreate(entry *PartyIndexEntry) {

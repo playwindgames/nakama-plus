@@ -1,0 +1,1028 @@
+L15-presence-direct —— 见同名提交说明（f3b895580、93f4d3078）：
+
+fix(cluster): L15 presence/匹配/组队日志逐节点直发
+
+- tracker 的 track/untrack/update、matchmaker、party 日志 toQueue 改 false：
+  原来走 gossip 队列且 RetransmitMult 默认 0，每条只发一次，3 节点 4/20、5 节点 0/20 全送达
+- 直发按目标节点各一个有界队列 + goroutine（peer_sender.go）：按节点保序，
+  慢节点不再拖住所有日志；满了丢弃并计数，Warn 限频；节点离开关队列、关停全关
+- 新配置 cluster.peer_send_queue_size（默认 256）
+- RetransmitMult 未配置时用 memberlist 默认 4（memberlist 与日志队列共用），去掉重复赋值
+- 接收端补 UpdateTrack 分支（原来状态/meta 更新只靠全量同步）
+- 版本号严格递增（时钟回拨不再让新日志被跳过）
+- 接收入口满丢弃计数 + 限频 Warn
+
+
+fix(cluster): L15 队列默认值调大；乱序跳过计数 + 限频 Warn
+
+- binary_log_queue_size 默认 16 → 4096，peer_send_queue_size 默认 256 → 4096
+  （直发后 50 人同时连入，16 即溢出）
+- 接收端「版本 ≤ 已处理」跳过时计数，每分钟最多一条 Warn（原来只有 Debug，线上看不到）；
+  U1 第二步不在本层做，由 L11 全量同步补回
+
+
+diff --git a/server/peer.go b/server/peer.go
+index 914444db6..b3f9a031e 100644
+--- a/server/peer.go
++++ b/server/peer.go
+@@ -108,6 +108,7 @@ type (
+ 		etcdClient             *kit.EtcdClientV3
+ 		leader                 *PeerLeader
+ 		registrar              *peerRegistrar       // playwind L14：etcd 注册自愈
++		senders                *peerSenders         // playwind L15：直发日志按目标节点的发送队列
+ 		svcMu                  sync.Mutex           // playwind L14：串行化 onServiceUpdate / 对账
+ 		pendingRemoval         map[string]time.Time // playwind L14 R2：role/name → 首次发现从 etcd 消失的时刻
+ 		memberlistMissing      map[string]time.Time // playwind L14 ⑤：在注册表但不在 memberlist 的首次发现时刻
+@@ -130,6 +131,10 @@ type (
+ 		msgChan                chan *peerMsg
+ 		binaryLogBroadcastChan chan *binaryLogMsg
+ 		binaryLogDropped       atomic.Int64 // playwind L12：发送队列满被丢弃的累计数
++		incomingDropped        atomic.Int64 // playwind L15：接收入口满被丢弃的累计数
++		incomingDropWarnAt     atomic.Int64 // playwind L15：上次 Warn 的 unix 秒
++		binaryLogSkipped       atomic.Int64 // playwind L15：乱序到达被跳过的日志累计数
++		binaryLogSkipWarnAt    atomic.Int64 // playwind L15：上次 Warn 的 unix 秒
+ 		wk                     *worker.WorkerPool
+ 		protojsonMarshaler     *protojson.MarshalOptions
+ 		protojsonUnmarshaler   *protojson.UnmarshalOptions
+@@ -190,13 +195,21 @@ func NewLocalPeer(db *sql.DB, logger *zap.Logger, name string, metadata map[stri
+ 
+ 	s.endpoint.BindMemberlistNode(m.LocalNode())
+ 	s.memberlist = m
++	s.senders = newPeerSenders(logger, c.peerSendQueueSize(), func(name string, msg []byte) (bool, error) {
++		ep, ok := s.members.Load(name)
++		if !ok {
++			return false, nil
++		}
++		return true, s.memberlist.SendReliable(ep.MemberlistNode(), msg)
++	})
+ 	s.binaryLog = NewLocalBinaryLog(logger, name)
+ 
+ 	s.transmitLimitedQueue = &memberlist.TransmitLimitedQueue{
+ 		NumNodes: func() int {
+ 			return m.NumMembers()
+ 		},
+-		RetransmitMult: c.RetransmitMult,
++		// playwind L15：用 toMemberlistConfig 算好的值（未配置 = memberlist 默认 4）；原来取配置原值，默认 0 ⇒ 每条只发一次
++		RetransmitMult: c.retransmitMult(),
+ 	}
+ 
+ 	if c.Etcd != nil && len(c.Etcd.Endpoints) > 0 {
+@@ -238,10 +251,15 @@ func (s *LocalPeer) NotifyMsg(msg []byte) {
+ 	case s.msgChan <- &peerMsg{msgType: PeerMsg_NOTIFY, data: msgCopy}:
+ 		// Message queued successfully
+ 	default:
+-		s.logger.Warn("Message incoming queue full, dropping message",
+-			zap.Int("queue_size", cap(s.msgChan)),
+-			zap.Int("message_size", len(msg)))
+-		// Consider implementing metrics here to track dropped messages
++		// playwind L15：直发后每个节点要收下所有对端的全部日志，这里满了会丢；累计计数、每分钟最多一条 Warn
++		dropped := s.incomingDropped.Add(1)
++		now := time.Now().Unix()
++		if prev := s.incomingDropWarnAt.Load(); now-prev >= 60 && s.incomingDropWarnAt.CompareAndSwap(prev, now) {
++			s.logger.Warn("Message incoming queue full, dropping message",
++				zap.Int("queue_size", cap(s.msgChan)),
++				zap.Int("message_size", len(msg)),
++				zap.Int64("dropped_total", dropped))
++		}
+ 	}
+ }
+ 
+@@ -488,6 +506,11 @@ func (s *LocalPeer) NotifyLeave(node *memberlist.Node) {
+ 		zap.String("node", endpoint.Name()),
+ 		zap.String("address", node.Address()))
+ 
++	// playwind L15：关掉发给它的队列
++	if s.senders != nil {
++		s.senders.closeNode(node.Name)
++	}
++
+ 	// Clean up resources asynchronously to avoid blocking
+ 	if !s.wk.Stopped() {
+ 		s.wk.Submit(func() {
+@@ -580,6 +603,11 @@ func (s *LocalPeer) Shutdown() {
+ 			s.leader.Stop()
+ 		}
+ 
++		// playwind L15：停止直发队列（不等待在途发送）
++		if s.senders != nil {
++			s.senders.closeAll()
++		}
++
+ 		// Shutdown service registry
+ 		s.logger.Debug("Shutting down service registry")
+ 		s.serviceRegistry.Shutdown()
+@@ -1187,14 +1215,15 @@ func (s *LocalPeer) processBinaryLogBroadcast() {
+ 			bytes, _ := proto.Marshal(frame)
+ 			// 如果不加入队列
+ 			// 那么就直接实时发出去
++			// playwind L15 注意：toQueue=true（gossip）与直发共用同一个版本号序列；gossip 晚到的日志
++			// 版本必然低于之后直发的日志，接收端会把它当旧日志跳过。需要可靠送达的日志不要用 toQueue=true。
+ 			if !m.toQueue {
++				// playwind L15：按目标节点入队，由各节点自己的 goroutine 按顺序发；一个节点慢不再拖住所有日志
+ 				s.members.Range(func(key string, value Endpoint) bool {
+ 					if value.Name() == s.endpoint.Name() {
+ 						return true
+ 					}
+-					if err := s.memberlist.SendReliable(value.MemberlistNode(), bytes); err != nil {
+-						s.logger.Error("Failed to send broadcast", zap.String("name", key))
+-					}
++					s.senders.enqueue(value.Name(), bytes)
+ 					return true
+ 				})
+ 			} else {
+@@ -1432,6 +1461,22 @@ func (s *LocalPeer) onResponseWriter(frame *pb.Frame) {
+ 
+ func (s *LocalPeer) onBan(node string, presence *pb.BanValue) {}
+ 
++// playwind L15：远端节点的状态 / meta 更新
++func (s *LocalPeer) onUpdateTrack(node string, presence *pb.Presence) {
++	if node == s.endpoint.Name() {
++		return
++	}
++	sessionID := uuid.FromStringOrNil(presence.SessionID)
++	userID := uuid.FromStringOrNil(presence.UserID)
++	if sessionID.IsNil() || userID.IsNil() || len(presence.Stream) != len(presence.Meta) {
++		s.logger.Warn("onUpdateTrack invalid presence", zap.String("SessionID", presence.SessionID), zap.String("userID", presence.UserID), zap.String("node", node))
++		return
++	}
++	for k, v := range presence.Stream {
++		s.tracker.Update(s.ctx, sessionID, pb2PresenceStream(v), userID, pb2PresenceMeta(presence.Meta[k]), node)
++	}
++}
++
+ func (s *LocalPeer) onTrack(node string, presence *pb.Presence) {
+ 	if node == s.endpoint.Name() {
+ 		return
+diff --git a/server/peer_binary_log.go b/server/peer_binary_log.go
+index c2e7a1b1d..f92311b6f 100644
+--- a/server/peer_binary_log.go
++++ b/server/peer_binary_log.go
+@@ -1,6 +1,7 @@
+ package server
+ 
+ import (
++	"fmt"
+ 	"strings"
+ 	"time"
+ 
+@@ -40,9 +41,18 @@ func (b *LocalBinaryLog) GetVersion() int64 {
+ 	return b.version.Load()
+ }
+ 
++// playwind L15：版本号严格递增。原来直接取墙钟纳秒，时钟回拨后新日志版本变小，会被所有接收端当作旧日志跳过。
+ func (b *LocalBinaryLog) RefreshVersion() int64 {
+-	b.version.Store(time.Now().UTC().UnixNano())
+-	return b.version.Load()
++	for {
++		prev := b.version.Load()
++		next := time.Now().UTC().UnixNano()
++		if next <= prev {
++			next = prev + 1
++		}
++		if b.version.CompareAndSwap(prev, next) {
++			return next
++		}
++	}
+ }
+ 
+ func (b *LocalBinaryLog) GetVersionByNode(node string) int64 {
+@@ -65,6 +75,16 @@ func (s *LocalPeer) handleBinaryLog(v *pb.BinaryLog) {
+ 
+ 	if lastVersion := s.binaryLog.GetVersionByNode(v.Node); lastVersion >= v.Version {
+ 		s.logger.Debug("Skip log", append(logFields, zap.Int64("lastVersion", lastVersion))...)
++		// playwind L15：乱序到达的旧日志被跳过（U1 第二步未做，靠 L11 全量同步补回）；计数 + 每分钟最多一条 Warn，供线上观测频率
++		skipped := s.binaryLogSkipped.Add(1)
++		now := time.Now().Unix()
++		if prev := s.binaryLogSkipWarnAt.Load(); now-prev >= 60 && s.binaryLogSkipWarnAt.CompareAndSwap(prev, now) {
++			s.logger.Warn("Skipped out-of-order binary log; full state sync will repair",
++				append(logFields,
++					zap.Int64("lastVersion", lastVersion),
++					zap.String("payload", fmt.Sprintf("%T", v.Payload)),
++					zap.Int64("skipped_total", skipped))...)
++		}
+ 		return
+ 	}
+ 
+@@ -78,6 +98,10 @@ func (s *LocalPeer) handleBinaryLog(v *pb.BinaryLog) {
+ 	case *pb.BinaryLog_Untrack:
+ 		s.onUntrack(v.Node, payload.Untrack)
+ 		s.logger.Debug("processed untrack log", append(logFields, zap.Any("payload", payload.Untrack))...)
++	case *pb.BinaryLog_UpdateTrack:
++		// playwind L15：原来没有这个分支，状态 / meta 更新只能等全量同步才传到别的节点
++		s.onUpdateTrack(v.Node, payload.UpdateTrack)
++		s.logger.Debug("processed update track log", append(logFields, zap.Any("payload", payload.UpdateTrack))...)
+ 	case *pb.BinaryLog_MatchmakerAdd:
+ 		extract := pb2MatchmakerExtract(payload.MatchmakerAdd)
+ 		_, _, err := s.matchmaker.Add(s.ctx, extract.Presences, extract.SessionID, extract.PartyId, extract.Query, extract.MinCount, extract.MaxCount, extract.CountMultiple, extract.StringProperties, extract.NumericProperties)
+diff --git a/server/peer_binlog_queue_test.go b/server/peer_binlog_queue_test.go
+index fc791d7af..8ed9aebde 100644
+--- a/server/peer_binlog_queue_test.go
++++ b/server/peer_binlog_queue_test.go
+@@ -10,8 +10,8 @@ import (
+ )
+ 
+ func TestBinaryLogQueueSize(t *testing.T) {
+-	t.Run("默认 16（= 原来写死的值，零行为变化）", func(t *testing.T) {
+-		if got := NewPeerConfig().binaryLogQueueSize(); got != 16 {
++	t.Run("默认 4096（L15 从 16 调大）", func(t *testing.T) {
++		if got := NewPeerConfig().binaryLogQueueSize(); got != 4096 {
+ 			t.Fatalf("got %d", got)
+ 		}
+ 	})
+@@ -25,7 +25,7 @@ func TestBinaryLogQueueSize(t *testing.T) {
+ 	t.Run("非正数回落到默认", func(t *testing.T) {
+ 		c := NewPeerConfig()
+ 		c.BinaryLogQueueSize = -1
+-		if got := c.binaryLogQueueSize(); got != 16 {
++		if got := c.binaryLogQueueSize(); got != 4096 {
+ 			t.Fatalf("got %d", got)
+ 		}
+ 	})
+diff --git a/server/peer_config.go b/server/peer_config.go
+index b2218b520..48ac5e570 100644
+--- a/server/peer_config.go
++++ b/server/peer_config.go
+@@ -19,10 +19,10 @@ type (
+ 		TCPTimeout          int                     `yaml:"tcp_timeout" json:"tcp_timeout" usage:"tcp_timeout is the timeout for establishing a stream connection with a remote node for a full state sync, and for stream read and writeoperations, Default value is 10 Second"`
+ 		ProbeTimeout        int                     `yaml:"probe_timeout" json:"probe_timeout" usage:"probe_timeout is the timeout to wait for an ack from a probed node before assuming it is unhealthy. This should be set to 99-percentile of RTT (round-trip time) on your network. In whole seconds; when unset, memberlist LAN default 500ms applies."`
+ 		ProbeInterval       int                     `yaml:"probe_interval" json:"probe_interval" usage:"probe_interval is the interval between random node probes. Setting this lower (more frequent) will cause the memberlist cluster to detect failed nodes more quickly at the expense of increased bandwidth usage., Default value is 1 Second"`
+-		RetransmitMult      int                     `yaml:"retransmit_mult" json:"retransmit_mult" usage:"retransmit_mult is the multiplier used to determine the maximum number of retransmissions attempted, Default value is 2"`
++		RetransmitMult      int                     `yaml:"retransmit_mult" json:"retransmit_mult" usage:"retransmit_mult is the multiplier used to determine the maximum number of retransmissions attempted, Default value is 4 (memberlist default)"`
+ 		MaxGossipPacketSize int                     `yaml:"max_gossip_packet_size" json:"max_gossip_packet_size" usage:"max_gossip_packet_size Maximum number of bytes that memberlist will put in a packet (this will be for UDP packets by default with a NetTransport), Default value is 1400"`
+ 		BroadcastQueueSize  int                     `yaml:"broadcast_queue_size" json:"broadcast_queue_size" usage:"broadcast message queue size"`
+-		BinaryLogQueueSize  int                     `yaml:"binary_log_queue_size" json:"binary_log_queue_size" usage:"Capacity of the outgoing binary log queue; messages are dropped (and counted) when full. Default 16."`
++		BinaryLogQueueSize  int                     `yaml:"binary_log_queue_size" json:"binary_log_queue_size" usage:"Capacity of the outgoing binary log queue; messages are dropped (and counted) when full. Default 4096."`
+ 		Members             []string                `yaml:"members" json:"members" usage:""`
+ 		SecretKey           string                  `yaml:"secret_key" json:"secretKey" usage:" SecretKey is used to initialize the primary encryption key in a keyring.The value should be either 16, 24, or 32 bytes to select AES-128,AES-192, or AES-256."`
+ 		Etcd                *kit.EtcdClientv3Config `yaml:"etcd" json:"etcd" usage:"Etcd config"`
+@@ -34,6 +34,9 @@ type (
+ 
+ 		// playwind L14 R2
+ 		RegistryRemovalGraceSec int `yaml:"registry_removal_grace_sec" json:"registry_removal_grace_sec" usage:"Seconds a node must stay absent from the etcd registry (while still alive in memberlist) before it is removed from the local service registry. Prevents nodes from disagreeing on leaderboard callback ownership while etcd recovers. Default 30."`
++
++		// playwind L15
++		PeerSendQueueSize int `yaml:"peer_send_queue_size" json:"peer_send_queue_size" usage:"Capacity of the per-node outgoing queue for directly sent binary logs; messages to that node are dropped (and counted) when full. Default 4096."`
+ 	}
+ )
+ 
+@@ -59,6 +62,7 @@ func (c *PeerConfig) Clone() *PeerConfig {
+ 		MaxGossipPacketSize: c.MaxGossipPacketSize,
+ 		BroadcastQueueSize:  c.BroadcastQueueSize,
+ 		BinaryLogQueueSize:  c.BinaryLogQueueSize,
++		PeerSendQueueSize:   c.PeerSendQueueSize, // playwind L15
+ 		Members:             make([]string, len(c.Members)),
+ 		SecretKey:           c.SecretKey,
+ 		LeaderElection:      c.LeaderElection,
+@@ -113,18 +117,12 @@ func toMemberlistConfig(s Peer, name string, c *PeerConfig) *memberlist.Config {
+ 		cfg.ProbeInterval = time.Duration(c.ProbeInterval) * time.Second
+ 	}
+ 
+-	if c.RetransmitMult > 0 {
+-		cfg.RetransmitMult = c.RetransmitMult
+-	}
++	cfg.RetransmitMult = c.retransmitMult() // playwind L15
+ 
+ 	if c.MaxGossipPacketSize > 0 {
+ 		cfg.UDPBufferSize = c.MaxGossipPacketSize
+ 	}
+ 
+-	if c.RetransmitMult > 0 {
+-		cfg.RetransmitMult = c.RetransmitMult
+-	}
+-
+ 	if c.SecretKey != "" {
+ 		cfg.SecretKey = []byte(c.SecretKey)
+ 	}
+@@ -141,7 +139,26 @@ func toMemberlistConfig(s Peer, name string, c *PeerConfig) *memberlist.Config {
+ }
+ 
+ // playwind L12：binary log 发送队列容量。默认 16 = 原来写死的值（零行为变化），由项目配置显式调大（U8）。
+-const defaultBinaryLogQueueSize = 16
++// playwind L15：16 → 4096。直发后连接潮时 16 很快溢出（实测 50 人同时连入即丢 10 条）
++const defaultBinaryLogQueueSize = 4096
++
++// playwind L15：memberlist 与 binary log 队列共用的重传系数；未配置时用 memberlist 默认值（4），不能是 0
++func (c *PeerConfig) retransmitMult() int {
++	if c != nil && c.RetransmitMult > 0 {
++		return c.RetransmitMult
++	}
++	return memberlist.DefaultLANConfig().RetransmitMult
++}
++
++// playwind L15
++const defaultPeerSendQueueSize = 4096
++
++func (c *PeerConfig) peerSendQueueSize() int {
++	if c == nil || c.PeerSendQueueSize <= 0 {
++		return defaultPeerSendQueueSize
++	}
++	return c.PeerSendQueueSize
++}
+ 
+ func (c *PeerConfig) binaryLogQueueSize() int {
+ 	if c == nil || c.BinaryLogQueueSize <= 0 {
+diff --git a/server/peer_matchmaker.go b/server/peer_matchmaker.go
+index 252f94574..8d031c59f 100644
+--- a/server/peer_matchmaker.go
++++ b/server/peer_matchmaker.go
+@@ -11,7 +11,7 @@ func (s *LocalPeer) MatchmakerAdd(extract *pb.MatchmakerExtract) {
+ 		Payload: &pb.BinaryLog_MatchmakerAdd{
+ 			MatchmakerAdd: extract,
+ 		},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ func (s *LocalPeer) MatchmakerRemoveSession(sessionID, ticket string) {
+ 	s.BinaryLogBroadcast(&pb.BinaryLog{
+@@ -22,7 +22,7 @@ func (s *LocalPeer) MatchmakerRemoveSession(sessionID, ticket string) {
+ 				Ticket:    ticket,
+ 			},
+ 		},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ 
+ func (s *LocalPeer) MatchmakerRemoveSessionAll(sessionID string) {
+@@ -31,7 +31,7 @@ func (s *LocalPeer) MatchmakerRemoveSessionAll(sessionID string) {
+ 		Payload: &pb.BinaryLog_MatchmakerRemoveSessionAll{
+ 			MatchmakerRemoveSessionAll: &pb.MatchmakerExtract{SessionId: sessionID},
+ 		},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ 
+ func (s *LocalPeer) MatchmakerRemoveParty(partyID, ticket string) {
+@@ -43,7 +43,7 @@ func (s *LocalPeer) MatchmakerRemoveParty(partyID, ticket string) {
+ 				Ticket:  ticket,
+ 			},
+ 		},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ 
+ func (s *LocalPeer) MatchmakerRemovePartyAll(partyID string) {
+@@ -54,7 +54,7 @@ func (s *LocalPeer) MatchmakerRemovePartyAll(partyID string) {
+ 				PartyId: partyID,
+ 			},
+ 		},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ 
+ func (s *LocalPeer) MatchmakerRemoveAll(node string) {
+@@ -65,7 +65,7 @@ func (s *LocalPeer) MatchmakerRemoveAll(node string) {
+ 				Node: node,
+ 			},
+ 		},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ 
+ func (s *LocalPeer) MatchmakerRemove(tickets []string) {
+diff --git a/server/peer_party.go b/server/peer_party.go
+index 0f2faf33c..fe29c7f8c 100644
+--- a/server/peer_party.go
++++ b/server/peer_party.go
+@@ -16,14 +16,14 @@ func (s *LocalPeer) PartyCreate(entry *PartyIndexEntry) {
+ 	s.BinaryLogBroadcast(&pb.BinaryLog{
+ 		Node:    s.endpoint.Name(),
+ 		Payload: &pb.BinaryLog_PartyCreate{PartyCreate: partyIndex2pb(entry)},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ 
+ func (s *LocalPeer) PartyClose(id string) {
+ 	s.BinaryLogBroadcast(&pb.BinaryLog{
+ 		Node:    s.endpoint.Name(),
+ 		Payload: &pb.BinaryLog_PartyClose{PartyClose: id},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ 
+ func (p *LocalPartyRegistry) handleFromRemotePartyCreate(entry *PartyIndexEntry) {
+diff --git a/server/peer_sender.go b/server/peer_sender.go
+new file mode 100644
+index 000000000..44584bb99
+--- /dev/null
++++ b/server/peer_sender.go
+@@ -0,0 +1,161 @@
++// Copyright 2026 Playwind. Patch layer L15 (direct binary log send).
++//
++// playwind L15：直发的 binary log 按目标节点各用一个有界队列 + 一个发送 goroutine。
++//   - 原来在唯一的 processBinaryLogBroadcast goroutine 里对每个节点串行 SendReliable：任何一个节点卡住
++//     （TCP 超时默认 10s）都会让所有日志排队，L12 的输入通道满了就丢。
++//   - 每个节点一个 goroutine、FIFO 发送 ⇒ 同一目标节点按版本顺序发出；一个节点慢不影响别的节点。
++//   - 队列满丢弃这一条并按节点计数；发送失败不重试（重试会打乱顺序），丢失由 L11 全量同步补。
++package server
++
++import (
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"go.uber.org/zap"
++)
++
++const peerSenderWarnInterval = time.Minute
++
++type peerSender struct {
++	name  string
++	ch    chan []byte
++	stop  chan struct{}
++	once  sync.Once
++	sent  atomic.Int64
++	fail  atomic.Int64
++	drop  atomic.Int64
++	warnA atomic.Int64 // 上次发送失败 Warn 的 unix 秒
++	warnB atomic.Int64 // 上次队列满 Warn 的 unix 秒
++}
++
++func (ps *peerSender) close() {
++	ps.once.Do(func() { close(ps.stop) })
++}
++
++// peerSenders 管理所有目标节点的发送器。
++type peerSenders struct {
++	logger    *zap.Logger
++	queueSize int
++	// send 实际发送：生产中是「按名字查当前 endpoint + memberlist.SendReliable」；返回 ok=false 表示该节点已不在成员中。
++	send func(name string, msg []byte) (ok bool, err error)
++
++	mu      sync.Mutex
++	senders map[string]*peerSender
++	closed  bool
++}
++
++func newPeerSenders(logger *zap.Logger, queueSize int, send func(name string, msg []byte) (bool, error)) *peerSenders {
++	return &peerSenders{
++		logger:    logger,
++		queueSize: queueSize,
++		send:      send,
++		senders:   make(map[string]*peerSender),
++	}
++}
++
++// enqueue 把一条消息放进目标节点的队列；不阻塞。
++func (p *peerSenders) enqueue(name string, msg []byte) {
++	p.mu.Lock()
++	if p.closed {
++		p.mu.Unlock()
++		return
++	}
++	ps, ok := p.senders[name]
++	if !ok {
++		ps = &peerSender{name: name, ch: make(chan []byte, p.queueSize), stop: make(chan struct{})}
++		p.senders[name] = ps
++		go p.run(ps)
++	}
++	p.mu.Unlock()
++
++	select {
++	case ps.ch <- msg:
++	default:
++		dropped := ps.drop.Add(1)
++		if p.shouldWarn(&ps.warnB) {
++			p.logger.Warn("Peer send queue full, dropping binary log",
++				zap.String("node", name),
++				zap.Int("queue_size", cap(ps.ch)),
++				zap.Int64("dropped_total", dropped))
++		}
++	}
++}
++
++func (p *peerSenders) run(ps *peerSender) {
++	defer p.remove(ps)
++	for {
++		select {
++		case <-ps.stop:
++			return
++		case msg := <-ps.ch:
++			// 先看是否已停止：stop 与 ch 同时就绪时 select 随机选，停止后不应再发
++			select {
++			case <-ps.stop:
++				return
++			default:
++			}
++			ok, err := p.send(ps.name, msg)
++			if !ok {
++				// 节点已不在成员中（离开与入队竞争时会出现）：退出，后续消息不会再给它入队
++				return
++			}
++			if err != nil {
++				failed := ps.fail.Add(1)
++				if p.shouldWarn(&ps.warnA) {
++					p.logger.Warn("Failed to send binary log to peer",
++						zap.String("node", ps.name),
++						zap.Int64("failed_total", failed),
++						zap.Int64("sent_total", ps.sent.Load()),
++						zap.Error(err))
++				}
++				continue
++			}
++			ps.sent.Add(1)
++		}
++	}
++}
++
++// remove 只删除仍是这个实例的条目：同名节点重新加入后建的新发送器不能被旧的误删。
++func (p *peerSenders) remove(ps *peerSender) {
++	ps.close()
++	p.mu.Lock()
++	if cur, ok := p.senders[ps.name]; ok && cur == ps {
++		delete(p.senders, ps.name)
++	}
++	p.mu.Unlock()
++}
++
++// closeNode 在节点离开时调用：关闭它的发送器，队列里剩余的消息丢弃。
++func (p *peerSenders) closeNode(name string) {
++	p.mu.Lock()
++	ps, ok := p.senders[name]
++	if ok {
++		delete(p.senders, name)
++	}
++	p.mu.Unlock()
++	if ok {
++		ps.close()
++	}
++}
++
++// closeAll 在关停时调用；之后 enqueue 为空操作。不等待在途的发送（它自己有 TCP 超时）。
++func (p *peerSenders) closeAll() {
++	p.mu.Lock()
++	p.closed = true
++	all := p.senders
++	p.senders = make(map[string]*peerSender)
++	p.mu.Unlock()
++	for _, ps := range all {
++		ps.close()
++	}
++}
++
++func (p *peerSenders) shouldWarn(last *atomic.Int64) bool {
++	now := time.Now().Unix()
++	prev := last.Load()
++	if now-prev < int64(peerSenderWarnInterval/time.Second) {
++		return false
++	}
++	return last.CompareAndSwap(prev, now)
++}
+diff --git a/server/peer_sender_test.go b/server/peer_sender_test.go
+new file mode 100644
+index 000000000..3be96fada
+--- /dev/null
++++ b/server/peer_sender_test.go
+@@ -0,0 +1,422 @@
++// Copyright 2026 Playwind. Patch layer L15 (direct binary log send) tests.
++package server
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/doublemo/nakama-kit/pb"
++	"github.com/gofrs/uuid/v5"
++	"github.com/hashicorp/memberlist"
++	"go.uber.org/zap"
++	"go.uber.org/zap/zaptest/observer"
++)
++
++// ---------- 记录型发送函数 ----------
++
++type sendRecorder struct {
++	mu    sync.Mutex
++	got   map[string][][]byte
++	block map[string]chan struct{} // 非 nil 时，发给该节点会阻塞到通道关闭
++	gone  map[string]bool          // 模拟节点已不在成员中
++	cond  *sync.Cond
++}
++
++func newSendRecorder() *sendRecorder {
++	r := &sendRecorder{got: map[string][][]byte{}, block: map[string]chan struct{}{}, gone: map[string]bool{}}
++	r.cond = sync.NewCond(&r.mu)
++	return r
++}
++
++func (r *sendRecorder) send(name string, msg []byte) (bool, error) {
++	r.mu.Lock()
++	b := r.block[name]
++	gone := r.gone[name]
++	r.mu.Unlock()
++	if gone {
++		return false, nil
++	}
++	if b != nil {
++		<-b
++	}
++	r.mu.Lock()
++	r.got[name] = append(r.got[name], msg)
++	r.cond.Broadcast()
++	r.mu.Unlock()
++	return true, nil
++}
++
++func (r *sendRecorder) count(name string) int {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return len(r.got[name])
++}
++
++// waitCount 等到某节点收到 n 条或超时，返回实际条数
++func (r *sendRecorder) waitCount(name string, n int, timeout time.Duration) int {
++	deadline := time.Now().Add(timeout)
++	for time.Now().Before(deadline) {
++		if c := r.count(name); c >= n {
++			return c
++		}
++		time.Sleep(2 * time.Millisecond)
++	}
++	return r.count(name)
++}
++
++// ---------- U1：presence / 匹配 / 组队日志走直发 ----------
++
++type recordingBinlogPeer struct {
++	Peer
++	mu      sync.Mutex
++	toQueue []bool
++}
++
++func (p *recordingBinlogPeer) BinaryLogBroadcast(_ *pb.BinaryLog, toQueue bool) {
++	p.mu.Lock()
++	p.toQueue = append(p.toQueue, toQueue)
++	p.mu.Unlock()
++}
++
++func TestL15PresenceLogsDirect(t *testing.T) {
++	tr := StartLocalTracker(logger, cfg, NewLocalSessionRegistry(metrics), nil, metrics, protojsonMarshaler)
++	defer tr.Stop()
++	rec := &recordingBinlogPeer{}
++	tr.SetPeer(rec)
++	lt := tr.(*LocalTracker)
++
++	sid, uid := uuid.Must(uuid.NewV4()), uuid.Must(uuid.NewV4())
++	stream := PresenceStream{Mode: StreamModeStatus, Subject: uid}
++	ops := []*TrackerOp{{Stream: stream, Meta: PresenceMeta{Status: "s"}}}
++	lt.TrackPeer(sid, uid, ops)
++	lt.UntrackPeer(sid, uid, []*PresenceStream{&stream}, []uint32{uint32(stream.Mode)}, 0, nil)
++	lt.UpdateTrackPeer(sid, uid, ops)
++
++	if len(rec.toQueue) != 3 {
++		t.Fatalf("broadcasts = %d, want 3", len(rec.toQueue))
++	}
++	for i, q := range rec.toQueue {
++		if q {
++			t.Fatalf("presence log #%d 走了 gossip 队列（toQueue=true），应直发", i)
++		}
++	}
++}
++
++func TestL15MatchmakerPartyLogsDirect(t *testing.T) {
++	s := &LocalPeer{logger: zap.NewNop(), endpoint: &fakeEndpoint{name: "n0"}, binaryLogBroadcastChan: make(chan *binaryLogMsg, 32)}
++	s.MatchmakerAdd(&pb.MatchmakerExtract{})
++	s.MatchmakerRemoveSession("s", "t")
++	s.MatchmakerRemoveSessionAll("s")
++	s.MatchmakerRemoveParty("p", "t")
++	s.MatchmakerRemovePartyAll("p")
++	s.MatchmakerRemoveAll("n0")
++	s.MatchmakerRemove([]string{"t"})
++	s.PartyCreate(&PartyIndexEntry{Id: "p"})
++	s.PartyClose("p")
++	close(s.binaryLogBroadcastChan)
++	n := 0
++	for m := range s.binaryLogBroadcastChan {
++		n++
++		if m.toQueue {
++			t.Fatalf("log %T 走了 gossip 队列（toQueue=true），应直发", m.msg.Payload)
++		}
++	}
++	if n != 9 {
++		t.Fatalf("logs = %d, want 9", n)
++	}
++}
++
++// processBinaryLogBroadcast：直发日志给每个非本节点成员各入队一次，不进 gossip 队列
++func TestL15BroadcastEnqueuesEveryMember(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	rec := newSendRecorder()
++	s := &LocalPeer{
++		ctx:                    ctx,
++		logger:                 zap.NewNop(),
++		endpoint:               &fakeEndpoint{name: "n0"},
++		members:                &MapOf[string, Endpoint]{},
++		binaryLogBroadcastChan: make(chan *binaryLogMsg, 16),
++		binaryLog:              NewLocalBinaryLog(zap.NewNop(), "n0"),
++		transmitLimitedQueue:   &memberlist.TransmitLimitedQueue{NumNodes: func() int { return 3 }, RetransmitMult: 4},
++	}
++	s.senders = newPeerSenders(zap.NewNop(), 16, rec.send)
++	for _, n := range []string{"n0", "n1", "n2"} {
++		s.members.Store(n, &fakeEndpoint{name: n})
++	}
++	go s.processBinaryLogBroadcast()
++	s.BinaryLogBroadcast(&pb.BinaryLog{Payload: &pb.BinaryLog_PartyClose{PartyClose: "p"}}, false)
++
++	for _, n := range []string{"n1", "n2"} {
++		if got := rec.waitCount(n, 1, time.Second); got != 1 {
++			t.Fatalf("%s received %d, want 1", n, got)
++		}
++	}
++	time.Sleep(20 * time.Millisecond)
++	if got := rec.count("n0"); got != 0 {
++		t.Fatalf("self received %d", got)
++	}
++	if q := s.transmitLimitedQueue.NumQueued(); q != 0 {
++		t.Fatalf("gossip queue has %d", q)
++	}
++}
++
++// ---------- U2：慢节点不阻塞其他节点 ----------
++
++func TestL15SlowPeerDoesNotBlockOthers(t *testing.T) {
++	rec := newSendRecorder()
++	release := make(chan struct{})
++	rec.block["slow"] = release
++	p := newPeerSenders(zap.NewNop(), 16, rec.send)
++	defer p.closeAll()
++	defer close(release)
++
++	start := time.Now()
++	p.enqueue("slow", []byte("a"))
++	p.enqueue("fast", []byte("a"))
++	if got := rec.waitCount("fast", 1, 100*time.Millisecond); got != 1 {
++		t.Fatalf("fast peer got %d within 100ms while slow peer is blocked", got)
++	}
++	if time.Since(start) > 100*time.Millisecond {
++		t.Fatalf("enqueue blocked for %v", time.Since(start))
++	}
++}
++
++// ---------- U3：同一节点按入队顺序发送 ----------
++
++func TestL15PerPeerOrder(t *testing.T) {
++	rec := newSendRecorder()
++	p := newPeerSenders(zap.NewNop(), 256, rec.send)
++	defer p.closeAll()
++	const n = 200
++	for i := 0; i < n; i++ {
++		p.enqueue("a", []byte{byte(i), byte(i >> 8)})
++	}
++	if got := rec.waitCount("a", n, 2*time.Second); got != n {
++		t.Fatalf("got %d, want %d", got, n)
++	}
++	rec.mu.Lock()
++	defer rec.mu.Unlock()
++	for i, m := range rec.got["a"] {
++		if int(m[0])|int(m[1])<<8 != i {
++			t.Fatalf("message #%d out of order: %v", i, m)
++		}
++	}
++}
++
++// ---------- U4：队列满丢弃、计数、不阻塞 ----------
++
++func TestL15QueueFullDropsAndCounts(t *testing.T) {
++	core, logs := observer.New(zap.WarnLevel)
++	rec := newSendRecorder()
++	release := make(chan struct{})
++	rec.block["a"] = release
++	p := newPeerSenders(zap.New(core), 2, rec.send)
++	defer p.closeAll()
++
++	start := time.Now()
++	for i := 0; i < 10; i++ {
++		p.enqueue("a", []byte{byte(i)})
++	}
++	if d := time.Since(start); d > 50*time.Millisecond {
++		t.Fatalf("enqueue blocked %v on full queue", d)
++	}
++	p.mu.Lock()
++	ps := p.senders["a"]
++	p.mu.Unlock()
++	// 1 条在途（被 send 阻塞）+ 2 条在队列 ⇒ 至少丢 7 条（goroutine 还没取走第一条时丢 8 条）
++	if d := ps.drop.Load(); d < 7 || d > 8 {
++		t.Fatalf("dropped = %d, want 7..8", d)
++	}
++	entries := logs.FilterMessage("Peer send queue full, dropping binary log").All()
++	if len(entries) != 1 {
++		t.Fatalf("warn logs = %d, want 1 (rate limited)", len(entries))
++	}
++	close(release)
++}
++
++// ---------- U5：节点离开 / 同名重新加入 / 关停 ----------
++
++func TestL15CloseNodeAndRejoin(t *testing.T) {
++	rec := newSendRecorder()
++	release := make(chan struct{})
++	rec.block["a"] = release
++	p := newPeerSenders(zap.NewNop(), 16, rec.send)
++	defer p.closeAll()
++
++	p.enqueue("a", []byte("old-1"))
++	p.mu.Lock()
++	old := p.senders["a"]
++	p.mu.Unlock()
++	time.Sleep(10 * time.Millisecond) // 让旧 goroutine 卡在 send 里
++
++	p.closeNode("a")
++	rec.mu.Lock()
++	delete(rec.block, "a") // 新加入的节点发送正常
++	rec.mu.Unlock()
++	p.enqueue("a", []byte("new-1"))
++	p.mu.Lock()
++	cur := p.senders["a"]
++	p.mu.Unlock()
++	if cur == nil || cur == old {
++		t.Fatal("rejoin did not create a new sender")
++	}
++
++	close(release) // 旧 goroutine 发完在途的这一条后看到 stop 退出，调用 remove(old)
++	time.Sleep(30 * time.Millisecond)
++	p.mu.Lock()
++	after := p.senders["a"]
++	p.mu.Unlock()
++	if after != cur {
++		t.Fatal("old sender's exit removed the new sender for the same node")
++	}
++	p.enqueue("a", []byte("new-2"))
++	if got := rec.waitCount("a", 3, time.Second); got != 3 { // old-1（在途）+ new-1 + new-2
++		t.Fatalf("got %d, want 3", got)
++	}
++}
++
++func TestL15SenderExitsWhenNodeGone(t *testing.T) {
++	rec := newSendRecorder()
++	rec.gone["a"] = true
++	p := newPeerSenders(zap.NewNop(), 16, rec.send)
++	defer p.closeAll()
++	p.enqueue("a", []byte("x"))
++	deadline := time.Now().Add(time.Second)
++	for time.Now().Before(deadline) {
++		p.mu.Lock()
++		_, ok := p.senders["a"]
++		p.mu.Unlock()
++		if !ok {
++			return
++		}
++		time.Sleep(2 * time.Millisecond)
++	}
++	t.Fatal("sender for a departed node did not exit")
++}
++
++func TestL15CloseAll(t *testing.T) {
++	rec := newSendRecorder()
++	p := newPeerSenders(zap.NewNop(), 16, rec.send)
++	p.enqueue("a", []byte("x"))
++	rec.waitCount("a", 1, time.Second)
++	p.closeAll()
++	p.enqueue("a", []byte("y"))
++	time.Sleep(20 * time.Millisecond)
++	if got := rec.count("a"); got != 1 {
++		t.Fatalf("got %d after closeAll, want 1", got)
++	}
++	p.mu.Lock()
++	n := len(p.senders)
++	p.mu.Unlock()
++	if n != 0 {
++		t.Fatalf("senders after closeAll = %d", n)
++	}
++}
++
++// ---------- U6：RetransmitMult 默认值 ----------
++
++func TestL15RetransmitMultDefault(t *testing.T) {
++	if got, want := NewPeerConfig().retransmitMult(), memberlist.DefaultLANConfig().RetransmitMult; got != want || got == 0 {
++		t.Fatalf("default retransmitMult = %d, want memberlist default %d", got, want)
++	}
++	c := NewPeerConfig()
++	c.RetransmitMult = 7
++	if got := c.Clone().retransmitMult(); got != 7 {
++		t.Fatalf("configured retransmitMult = %d, want 7", got)
++	}
++}
++
++func TestL15PeerSendQueueSize(t *testing.T) {
++	if got := NewPeerConfig().peerSendQueueSize(); got != 4096 {
++		t.Fatalf("default = %d", got)
++	}
++	c := NewPeerConfig()
++	c.PeerSendQueueSize = 1024
++	if got := c.Clone().peerSendQueueSize(); got != 1024 {
++		t.Fatalf("clone = %d", got)
++	}
++}
++
++// ---------- U7：版本号严格递增（时钟回拨） ----------
++
++func TestL15VersionMonotonic(t *testing.T) {
++	b := NewLocalBinaryLog(zap.NewNop(), "n0")
++	future := time.Now().Add(time.Hour).UnixNano()
++	b.version.Store(future) // 模拟之前时钟快了一小时、现在被 NTP 拨回
++	if v := b.RefreshVersion(); v <= future {
++		t.Fatalf("version went backwards: %d <= %d", v, future)
++	}
++	prev := b.GetVersion()
++	for i := 0; i < 1000; i++ {
++		v := b.RefreshVersion()
++		if v <= prev {
++			t.Fatalf("version not strictly increasing: %d <= %d", v, prev)
++		}
++		prev = v
++	}
++}
++
++// ---------- U8：接收端处理 UpdateTrack ----------
++
++func TestL15ReceiveUpdateTrack(t *testing.T) {
++	tr := StartLocalTracker(logger, cfg, NewLocalSessionRegistry(metrics), nil, metrics, protojsonMarshaler)
++	defer tr.Stop()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	s := &LocalPeer{
++		ctx:       ctx,
++		logger:    zap.NewNop(),
++		endpoint:  &fakeEndpoint{name: "n0"},
++		tracker:   tr,
++		binaryLog: NewLocalBinaryLog(zap.NewNop(), "n0"),
++	}
++
++	sid, uid := uuid.Must(uuid.NewV4()), uuid.Must(uuid.NewV4())
++	stream := PresenceStream{Mode: StreamModeChannel, Label: "room"}
++	if !tr.TrackMulti(ctx, sid, []*TrackerOp{{Stream: stream, Meta: PresenceMeta{Hidden: true, Status: "old"}}}, uid, "n1") {
++		t.Fatal("seed remote track failed")
++	}
++
++	s.handleBinaryLog(&pb.BinaryLog{
++		Node:    "n1",
++		Version: 1,
++		Payload: &pb.BinaryLog_UpdateTrack{UpdateTrack: &pb.Presence{
++			SessionID: sid.String(),
++			UserID:    uid.String(),
++			Stream:    []*pb.PresenceStream{presenceStream2PB(stream)},
++			Meta:      []*pb.PresenceMeta{presenceMeta2PB(PresenceMeta{Hidden: true, Status: "new"})},
++		}},
++	})
++
++	ps := tr.ListByStream(stream, true, true)
++	if len(ps) != 1 {
++		t.Fatalf("presences = %d, want 1", len(ps))
++	}
++	if ps[0].Meta.Status != "new" || ps[0].ID.Node != "n1" {
++		t.Fatalf("after UpdateTrack: status=%q node=%q, want new/n1", ps[0].Meta.Status, ps[0].ID.Node)
++	}
++}
++
++// ---------- U9：乱序跳过计数 + 限频 Warn ----------
++
++func TestL15SkipCountedAndRateLimited(t *testing.T) {
++	core, logs := observer.New(zap.WarnLevel)
++	s := &LocalPeer{logger: zap.New(core), endpoint: &fakeEndpoint{name: "n0"}, binaryLog: NewLocalBinaryLog(zap.NewNop(), "n0")}
++	s.binaryLog.SetVersionByNode("n1", 100)
++	for i := 0; i < 5; i++ {
++		s.handleBinaryLog(&pb.BinaryLog{Node: "n1", Version: int64(90 + i), Payload: &pb.BinaryLog_PartyClose{PartyClose: "p"}})
++	}
++	if got := s.binaryLogSkipped.Load(); got != 5 {
++		t.Fatalf("skipped = %d, want 5", got)
++	}
++	entries := logs.FilterMessage("Skipped out-of-order binary log; full state sync will repair").All()
++	if len(entries) != 1 {
++		t.Fatalf("warn logs = %d, want 1 (rate limited)", len(entries))
++	}
++	if got := s.binaryLog.GetVersionByNode("n1"); got != 100 {
++		t.Fatalf("version moved to %d on skip", got)
++	}
++}
+diff --git a/server/peer_tracker.go b/server/peer_tracker.go
+index 638cb7432..81f8cd915 100644
+--- a/server/peer_tracker.go
++++ b/server/peer_tracker.go
+@@ -193,7 +193,7 @@ func (t *LocalTracker) TrackPeer(sessionID uuid.UUID, userID uuid.UUID, ops []*T
+ 	t.peer.BinaryLogBroadcast(&pb.BinaryLog{
+ 		Node:    t.name,
+ 		Payload: &pb.BinaryLog_Track{Track: presence},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ 
+ func (t *LocalTracker) UntrackPeer(sessionID uuid.UUID, userID uuid.UUID, streams []*PresenceStream, modes []uint32, reason runtime.PresenceReason, skipStream *PresenceStream) {
+@@ -218,7 +218,7 @@ func (t *LocalTracker) UntrackPeer(sessionID uuid.UUID, userID uuid.UUID, stream
+ 	t.peer.BinaryLogBroadcast(&pb.BinaryLog{
+ 		Node:    t.name,
+ 		Payload: &pb.BinaryLog_Untrack{Untrack: untrack},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ 
+ func (t *LocalTracker) UpdateTrackPeer(sessionID uuid.UUID, userID uuid.UUID, ops []*TrackerOp) {
+@@ -238,7 +238,7 @@ func (t *LocalTracker) UpdateTrackPeer(sessionID uuid.UUID, userID uuid.UUID, op
+ 	t.peer.BinaryLogBroadcast(&pb.BinaryLog{
+ 		Node:    t.name,
+ 		Payload: &pb.BinaryLog_UpdateTrack{UpdateTrack: presence},
+-	}, true)
++	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
+ }
+ 
+ func (t *LocalTracker) UntrackByModes(sessionID uuid.UUID, modes map[uint8]struct{}, skipStream PresenceStream) {

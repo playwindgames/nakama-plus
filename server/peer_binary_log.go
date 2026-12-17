@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -40,9 +41,18 @@ func (b *LocalBinaryLog) GetVersion() int64 {
 	return b.version.Load()
 }
 
+// playwind L15：版本号严格递增。原来直接取墙钟纳秒，时钟回拨后新日志版本变小，会被所有接收端当作旧日志跳过。
 func (b *LocalBinaryLog) RefreshVersion() int64 {
-	b.version.Store(time.Now().UTC().UnixNano())
-	return b.version.Load()
+	for {
+		prev := b.version.Load()
+		next := time.Now().UTC().UnixNano()
+		if next <= prev {
+			next = prev + 1
+		}
+		if b.version.CompareAndSwap(prev, next) {
+			return next
+		}
+	}
 }
 
 func (b *LocalBinaryLog) GetVersionByNode(node string) int64 {
@@ -65,6 +75,16 @@ func (s *LocalPeer) handleBinaryLog(v *pb.BinaryLog) {
 
 	if lastVersion := s.binaryLog.GetVersionByNode(v.Node); lastVersion >= v.Version {
 		s.logger.Debug("Skip log", append(logFields, zap.Int64("lastVersion", lastVersion))...)
+		// playwind L15：乱序到达的旧日志被跳过（U1 第二步未做，靠 L11 全量同步补回）；计数 + 每分钟最多一条 Warn，供线上观测频率
+		skipped := s.binaryLogSkipped.Add(1)
+		now := time.Now().Unix()
+		if prev := s.binaryLogSkipWarnAt.Load(); now-prev >= 60 && s.binaryLogSkipWarnAt.CompareAndSwap(prev, now) {
+			s.logger.Warn("Skipped out-of-order binary log; full state sync will repair",
+				append(logFields,
+					zap.Int64("lastVersion", lastVersion),
+					zap.String("payload", fmt.Sprintf("%T", v.Payload)),
+					zap.Int64("skipped_total", skipped))...)
+		}
 		return
 	}
 
@@ -78,6 +98,10 @@ func (s *LocalPeer) handleBinaryLog(v *pb.BinaryLog) {
 	case *pb.BinaryLog_Untrack:
 		s.onUntrack(v.Node, payload.Untrack)
 		s.logger.Debug("processed untrack log", append(logFields, zap.Any("payload", payload.Untrack))...)
+	case *pb.BinaryLog_UpdateTrack:
+		// playwind L15：原来没有这个分支，状态 / meta 更新只能等全量同步才传到别的节点
+		s.onUpdateTrack(v.Node, payload.UpdateTrack)
+		s.logger.Debug("processed update track log", append(logFields, zap.Any("payload", payload.UpdateTrack))...)
 	case *pb.BinaryLog_MatchmakerAdd:
 		extract := pb2MatchmakerExtract(payload.MatchmakerAdd)
 		_, _, err := s.matchmaker.Add(s.ctx, extract.Presences, extract.SessionID, extract.PartyId, extract.Query, extract.MinCount, extract.MaxCount, extract.CountMultiple, extract.StringProperties, extract.NumericProperties)

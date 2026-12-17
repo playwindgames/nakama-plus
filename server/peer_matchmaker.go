@@ -11,7 +11,7 @@ func (s *LocalPeer) MatchmakerAdd(extract *pb.MatchmakerExtract) {
 		Payload: &pb.BinaryLog_MatchmakerAdd{
 			MatchmakerAdd: extract,
 		},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 func (s *LocalPeer) MatchmakerRemoveSession(sessionID, ticket string) {
 	s.BinaryLogBroadcast(&pb.BinaryLog{
@@ -22,7 +22,7 @@ func (s *LocalPeer) MatchmakerRemoveSession(sessionID, ticket string) {
 				Ticket:    ticket,
 			},
 		},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 
 func (s *LocalPeer) MatchmakerRemoveSessionAll(sessionID string) {
@@ -31,7 +31,7 @@ func (s *LocalPeer) MatchmakerRemoveSessionAll(sessionID string) {
 		Payload: &pb.BinaryLog_MatchmakerRemoveSessionAll{
 			MatchmakerRemoveSessionAll: &pb.MatchmakerExtract{SessionId: sessionID},
 		},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 
 func (s *LocalPeer) MatchmakerRemoveParty(partyID, ticket string) {
@@ -43,7 +43,7 @@ func (s *LocalPeer) MatchmakerRemoveParty(partyID, ticket string) {
 				Ticket:  ticket,
 			},
 		},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 
 func (s *LocalPeer) MatchmakerRemovePartyAll(partyID string) {
@@ -54,7 +54,7 @@ func (s *LocalPeer) MatchmakerRemovePartyAll(partyID string) {
 				PartyId: partyID,
 			},
 		},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 
 func (s *LocalPeer) MatchmakerRemoveAll(node string) {
@@ -65,7 +65,7 @@ func (s *LocalPeer) MatchmakerRemoveAll(node string) {
 				Node: node,
 			},
 		},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 
 func (s *LocalPeer) MatchmakerRemove(tickets []string) {

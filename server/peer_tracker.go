@@ -193,7 +193,7 @@ func (t *LocalTracker) TrackPeer(sessionID uuid.UUID, userID uuid.UUID, ops []*T
 	t.peer.BinaryLogBroadcast(&pb.BinaryLog{
 		Node:    t.name,
 		Payload: &pb.BinaryLog_Track{Track: presence},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 
 func (t *LocalTracker) UntrackPeer(sessionID uuid.UUID, userID uuid.UUID, streams []*PresenceStream, modes []uint32, reason runtime.PresenceReason, skipStream *PresenceStream) {
@@ -218,7 +218,7 @@ func (t *LocalTracker) UntrackPeer(sessionID uuid.UUID, userID uuid.UUID, stream
 	t.peer.BinaryLogBroadcast(&pb.BinaryLog{
 		Node:    t.name,
 		Payload: &pb.BinaryLog_Untrack{Untrack: untrack},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 
 func (t *LocalTracker) UpdateTrackPeer(sessionID uuid.UUID, userID uuid.UUID, ops []*TrackerOp) {
@@ -238,7 +238,7 @@ func (t *LocalTracker) UpdateTrackPeer(sessionID uuid.UUID, userID uuid.UUID, op
 	t.peer.BinaryLogBroadcast(&pb.BinaryLog{
 		Node:    t.name,
 		Payload: &pb.BinaryLog_UpdateTrack{UpdateTrack: presence},
-	}, true)
+	}, false) // playwind L15：直发（原 true 走 gossip 队列，RetransmitMult 默认 0 时只发一次）
 }
 
 func (t *LocalTracker) UntrackByModes(sessionID uuid.UUID, modes map[uint8]struct{}, skipStream PresenceStream) {

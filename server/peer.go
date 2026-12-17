@@ -108,6 +108,7 @@ type (
 		etcdClient             *kit.EtcdClientV3
 		leader                 *PeerLeader
 		registrar              *peerRegistrar       // playwind L14：etcd 注册自愈
+		senders                *peerSenders         // playwind L15：直发日志按目标节点的发送队列
 		svcMu                  sync.Mutex           // playwind L14：串行化 onServiceUpdate / 对账
 		pendingRemoval         map[string]time.Time // playwind L14 R2：role/name → 首次发现从 etcd 消失的时刻
 		memberlistMissing      map[string]time.Time // playwind L14 ⑤：在注册表但不在 memberlist 的首次发现时刻
@@ -130,6 +131,10 @@ type (
 		msgChan                chan *peerMsg
 		binaryLogBroadcastChan chan *binaryLogMsg
 		binaryLogDropped       atomic.Int64 // playwind L12：发送队列满被丢弃的累计数
+		incomingDropped        atomic.Int64 // playwind L15：接收入口满被丢弃的累计数
+		incomingDropWarnAt     atomic.Int64 // playwind L15：上次 Warn 的 unix 秒
+		binaryLogSkipped       atomic.Int64 // playwind L15：乱序到达被跳过的日志累计数
+		binaryLogSkipWarnAt    atomic.Int64 // playwind L15：上次 Warn 的 unix 秒
 		wk                     *worker.WorkerPool
 		protojsonMarshaler     *protojson.MarshalOptions
 		protojsonUnmarshaler   *protojson.UnmarshalOptions
@@ -190,13 +195,21 @@ func NewLocalPeer(db *sql.DB, logger *zap.Logger, name string, metadata map[stri
 
 	s.endpoint.BindMemberlistNode(m.LocalNode())
 	s.memberlist = m
+	s.senders = newPeerSenders(logger, c.peerSendQueueSize(), func(name string, msg []byte) (bool, error) {
+		ep, ok := s.members.Load(name)
+		if !ok {
+			return false, nil
+		}
+		return true, s.memberlist.SendReliable(ep.MemberlistNode(), msg)
+	})
 	s.binaryLog = NewLocalBinaryLog(logger, name)
 
 	s.transmitLimitedQueue = &memberlist.TransmitLimitedQueue{
 		NumNodes: func() int {
 			return m.NumMembers()
 		},
-		RetransmitMult: c.RetransmitMult,
+		// playwind L15：用 toMemberlistConfig 算好的值（未配置 = memberlist 默认 4）；原来取配置原值，默认 0 ⇒ 每条只发一次
+		RetransmitMult: c.retransmitMult(),
 	}
 
 	if c.Etcd != nil && len(c.Etcd.Endpoints) > 0 {
@@ -238,10 +251,15 @@ func (s *LocalPeer) NotifyMsg(msg []byte) {
 	case s.msgChan <- &peerMsg{msgType: PeerMsg_NOTIFY, data: msgCopy}:
 		// Message queued successfully
 	default:
-		s.logger.Warn("Message incoming queue full, dropping message",
-			zap.Int("queue_size", cap(s.msgChan)),
-			zap.Int("message_size", len(msg)))
-		// Consider implementing metrics here to track dropped messages
+		// playwind L15：直发后每个节点要收下所有对端的全部日志，这里满了会丢；累计计数、每分钟最多一条 Warn
+		dropped := s.incomingDropped.Add(1)
+		now := time.Now().Unix()
+		if prev := s.incomingDropWarnAt.Load(); now-prev >= 60 && s.incomingDropWarnAt.CompareAndSwap(prev, now) {
+			s.logger.Warn("Message incoming queue full, dropping message",
+				zap.Int("queue_size", cap(s.msgChan)),
+				zap.Int("message_size", len(msg)),
+				zap.Int64("dropped_total", dropped))
+		}
 	}
 }
 
@@ -488,6 +506,11 @@ func (s *LocalPeer) NotifyLeave(node *memberlist.Node) {
 		zap.String("node", endpoint.Name()),
 		zap.String("address", node.Address()))
 
+	// playwind L15：关掉发给它的队列
+	if s.senders != nil {
+		s.senders.closeNode(node.Name)
+	}
+
 	// Clean up resources asynchronously to avoid blocking
 	if !s.wk.Stopped() {
 		s.wk.Submit(func() {
@@ -578,6 +601,11 @@ func (s *LocalPeer) Shutdown() {
 		if s.leader != nil {
 			s.logger.Debug("Stopping leader election")
 			s.leader.Stop()
+		}
+
+		// playwind L15：停止直发队列（不等待在途发送）
+		if s.senders != nil {
+			s.senders.closeAll()
 		}
 
 		// Shutdown service registry
@@ -1187,14 +1215,15 @@ func (s *LocalPeer) processBinaryLogBroadcast() {
 			bytes, _ := proto.Marshal(frame)
 			// 如果不加入队列
 			// 那么就直接实时发出去
+			// playwind L15 注意：toQueue=true（gossip）与直发共用同一个版本号序列；gossip 晚到的日志
+			// 版本必然低于之后直发的日志，接收端会把它当旧日志跳过。需要可靠送达的日志不要用 toQueue=true。
 			if !m.toQueue {
+				// playwind L15：按目标节点入队，由各节点自己的 goroutine 按顺序发；一个节点慢不再拖住所有日志
 				s.members.Range(func(key string, value Endpoint) bool {
 					if value.Name() == s.endpoint.Name() {
 						return true
 					}
-					if err := s.memberlist.SendReliable(value.MemberlistNode(), bytes); err != nil {
-						s.logger.Error("Failed to send broadcast", zap.String("name", key))
-					}
+					s.senders.enqueue(value.Name(), bytes)
 					return true
 				})
 			} else {
@@ -1431,6 +1460,22 @@ func (s *LocalPeer) onResponseWriter(frame *pb.Frame) {
 }
 
 func (s *LocalPeer) onBan(node string, presence *pb.BanValue) {}
+
+// playwind L15：远端节点的状态 / meta 更新
+func (s *LocalPeer) onUpdateTrack(node string, presence *pb.Presence) {
+	if node == s.endpoint.Name() {
+		return
+	}
+	sessionID := uuid.FromStringOrNil(presence.SessionID)
+	userID := uuid.FromStringOrNil(presence.UserID)
+	if sessionID.IsNil() || userID.IsNil() || len(presence.Stream) != len(presence.Meta) {
+		s.logger.Warn("onUpdateTrack invalid presence", zap.String("SessionID", presence.SessionID), zap.String("userID", presence.UserID), zap.String("node", node))
+		return
+	}
+	for k, v := range presence.Stream {
+		s.tracker.Update(s.ctx, sessionID, pb2PresenceStream(v), userID, pb2PresenceMeta(presence.Meta[k]), node)
+	}
+}
 
 func (s *LocalPeer) onTrack(node string, presence *pb.Presence) {
 	if node == s.endpoint.Name() {
