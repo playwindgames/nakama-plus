@@ -13,10 +13,11 @@ RUN="docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -e GOPATH=/tmp/go \
   -e GOCACHE=/gocache -e GOMODCACHE=/gomod -e GOTOOLCHAIN=auto \
   -v $PWD:/src -v nkport-gocache:/gocache -v $GOMOD_DIR:/gomod -w /src golang:1.26"
 
-# 前提：M3 用全文替换 return false，依赖它只有一处。
-n=$(grep -cE '^\s*return false$' "$F")
+# 前提：M3 只替换「服务注册表取不到」那条 Warn 之后的第一个 return false，依赖这条 Warn 只有一处。
+# （L14 的 R1 在同一函数里又加了一个 return false，不能再全文替换。）
+n=$(grep -c 'Leaderboard scheduler cannot resolve service registry' "$F")
 if [ "$n" != "1" ]; then
-  echo "❌ 前提不成立：'return false' 有 $n 处，全文替换会误伤。改用更精确的匹配再跑。"
+  echo "❌ 前提不成立：'cannot resolve service registry' 有 $n 处，M3 的定位会错。"
   exit 1
 fi
 
@@ -46,7 +47,7 @@ mutate "M2 第二处 fnCanRun（tournament end 路径）" \
   '/fnCanRun(callback.id)/,+2d' 'RespectsCanRunTournamentEnd'
 
 mutate "M3 fail-closed 反转（服务注册表取不到时应 return false）" \
-  's/^\(\s*\)return false$/\1return true/' 'FnCanRunBranches'
+  '/Leaderboard scheduler cannot resolve service registry/,/return false/ s/^\(\s*\)return false$/\1return true/' 'FnCanRunBranches'
 
 # M4：#2538 的守卫。L6 套用后启用。
 #
