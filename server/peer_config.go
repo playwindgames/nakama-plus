@@ -19,7 +19,7 @@ type (
 		TCPTimeout          int                     `yaml:"tcp_timeout" json:"tcp_timeout" usage:"tcp_timeout is the timeout for establishing a stream connection with a remote node for a full state sync, and for stream read and writeoperations, Default value is 10 Second"`
 		ProbeTimeout        int                     `yaml:"probe_timeout" json:"probe_timeout" usage:"probe_timeout is the timeout to wait for an ack from a probed node before assuming it is unhealthy. This should be set to 99-percentile of RTT (round-trip time) on your network. In whole seconds; when unset, memberlist LAN default 500ms applies."`
 		ProbeInterval       int                     `yaml:"probe_interval" json:"probe_interval" usage:"probe_interval is the interval between random node probes. Setting this lower (more frequent) will cause the memberlist cluster to detect failed nodes more quickly at the expense of increased bandwidth usage., Default value is 1 Second"`
-		RetransmitMult      int                     `yaml:"retransmit_mult" json:"retransmit_mult" usage:"retransmit_mult is the multiplier used to determine the maximum number of retransmissions attempted, Default value is 2"`
+		RetransmitMult      int                     `yaml:"retransmit_mult" json:"retransmit_mult" usage:"retransmit_mult is the multiplier used to determine the maximum number of retransmissions attempted, Default value is 4 (memberlist default)"`
 		MaxGossipPacketSize int                     `yaml:"max_gossip_packet_size" json:"max_gossip_packet_size" usage:"max_gossip_packet_size Maximum number of bytes that memberlist will put in a packet (this will be for UDP packets by default with a NetTransport), Default value is 1400"`
 		BroadcastQueueSize  int                     `yaml:"broadcast_queue_size" json:"broadcast_queue_size" usage:"broadcast message queue size"`
 		BinaryLogQueueSize  int                     `yaml:"binary_log_queue_size" json:"binary_log_queue_size" usage:"Capacity of the outgoing binary log queue; messages are dropped (and counted) when full. Default 16."`
@@ -34,6 +34,9 @@ type (
 
 		// playwind L14 R2
 		RegistryRemovalGraceSec int `yaml:"registry_removal_grace_sec" json:"registry_removal_grace_sec" usage:"Seconds a node must stay absent from the etcd registry (while still alive in memberlist) before it is removed from the local service registry. Prevents nodes from disagreeing on leaderboard callback ownership while etcd recovers. Default 30."`
+
+		// playwind L15
+		PeerSendQueueSize int `yaml:"peer_send_queue_size" json:"peer_send_queue_size" usage:"Capacity of the per-node outgoing queue for directly sent binary logs; messages to that node are dropped (and counted) when full. Default 256."`
 	}
 )
 
@@ -59,6 +62,7 @@ func (c *PeerConfig) Clone() *PeerConfig {
 		MaxGossipPacketSize: c.MaxGossipPacketSize,
 		BroadcastQueueSize:  c.BroadcastQueueSize,
 		BinaryLogQueueSize:  c.BinaryLogQueueSize,
+		PeerSendQueueSize:   c.PeerSendQueueSize, // playwind L15
 		Members:             make([]string, len(c.Members)),
 		SecretKey:           c.SecretKey,
 		LeaderElection:      c.LeaderElection,
@@ -113,16 +117,10 @@ func toMemberlistConfig(s Peer, name string, c *PeerConfig) *memberlist.Config {
 		cfg.ProbeInterval = time.Duration(c.ProbeInterval) * time.Second
 	}
 
-	if c.RetransmitMult > 0 {
-		cfg.RetransmitMult = c.RetransmitMult
-	}
+	cfg.RetransmitMult = c.retransmitMult() // playwind L15
 
 	if c.MaxGossipPacketSize > 0 {
 		cfg.UDPBufferSize = c.MaxGossipPacketSize
-	}
-
-	if c.RetransmitMult > 0 {
-		cfg.RetransmitMult = c.RetransmitMult
 	}
 
 	if c.SecretKey != "" {
@@ -142,6 +140,24 @@ func toMemberlistConfig(s Peer, name string, c *PeerConfig) *memberlist.Config {
 
 // playwind L12：binary log 发送队列容量。默认 16 = 原来写死的值（零行为变化），由项目配置显式调大（U8）。
 const defaultBinaryLogQueueSize = 16
+
+// playwind L15：memberlist 与 binary log 队列共用的重传系数；未配置时用 memberlist 默认值（4），不能是 0
+func (c *PeerConfig) retransmitMult() int {
+	if c != nil && c.RetransmitMult > 0 {
+		return c.RetransmitMult
+	}
+	return memberlist.DefaultLANConfig().RetransmitMult
+}
+
+// playwind L15
+const defaultPeerSendQueueSize = 256
+
+func (c *PeerConfig) peerSendQueueSize() int {
+	if c == nil || c.PeerSendQueueSize <= 0 {
+		return defaultPeerSendQueueSize
+	}
+	return c.PeerSendQueueSize
+}
 
 func (c *PeerConfig) binaryLogQueueSize() int {
 	if c == nil || c.BinaryLogQueueSize <= 0 {
