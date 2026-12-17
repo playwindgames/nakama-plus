@@ -8,8 +8,42 @@ fix(scheduler): L16 移植上游 #2570（heroiclabs c1b25da8c）——调度器�
 - 手工合并：保留 L5 的定时器侧 Debug 日志（expiry_in 改用 time.Until）；L14 R1 不在此函数
 - 测试：上游 4 条（路径改为本仓模块路径；Runtime 补 peer，L5 钩子会读）；
   probe_340_p28_test 随 computeNext 签名改为 int64
-
-
+diff --git a/scripts/leaderboard/mutate-scheduler-3.40.sh b/scripts/leaderboard/mutate-scheduler-3.40.sh
+index 2b2e03bd9..a53ff8dc1 100755
+--- a/scripts/leaderboard/mutate-scheduler-3.40.sh
++++ b/scripts/leaderboard/mutate-scheduler-3.40.sh
+@@ -49,13 +49,13 @@ mutate "M2 第二处 fnCanRun（tournament end 路径）" \
+ mutate "M3 fail-closed 反转（服务注册表取不到时应 return false）" \
+   '/Leaderboard scheduler cannot resolve service registry/,/return false/ s/^\(\s*\)return false$/\1return true/' 'FnCanRunBranches'
+ 
+-# M4：#2538 的守卫。L6 套用后启用。
++# M4：#2538 的守卫。L6 套用后启用。L16（上游 #2570）把 nowUnix 换成了 fromUnix（不早于创建时间 / 开始时间）。
+ #
+ # 🔴 它同时承担 Task 11 Step 4 的「确认走到了目标分支」——
+ #    原计划用 grep 测试输出里的调度器日志来确认，实测恒为 0：P28 探针用的是
+ #    zap.NewNop()，Debug 日志根本不产生。突变才是可靠的手段：把守卫改回去，
+ #    S2 必须红；不红就说明 S2 根本没走到那个分支，是假绿。
+ mutate "M4 #2538 守卫（同时确认 S2 走到了目标分支）" \
+-  's/if expiry > 0 && nowUnix < expiry {/if expiry > 0 {/' 'EndedTournamentHides'
++  's/if expiry > 0 && fromUnix < expiry {/if expiry > 0 {/' 'EndedTournamentHides'
+ 
+ echo "全部突变点确认有效。"
+diff --git a/scripts/leaderboard/scheduler-regression.sh b/scripts/leaderboard/scheduler-regression.sh
+index 26d59160f..7b26a0c8d 100755
+--- a/scripts/leaderboard/scheduler-regression.sh
++++ b/scripts/leaderboard/scheduler-regression.sh
+@@ -67,9 +67,10 @@ BUDGET_SEC="${BUDGET_SEC:-30}"
+ # 新增合法调用点时，确认它不持锁，然后把这个数和 design.md D3 一起改。
+ # 3.32 时是 12；3.40 重写调度器 + 我方集群加法后为 18；
+ # L14 加 peer_reconcile.go onClusterMerged（分裂合回后重载榜单缓存再 Update，不持锁）后为 19。
++# L16 移植上游 #2570 的测试（leaderboard_scheduler_test.go 直接调 ls.Update()，不持锁）后为 20。
+ # 这是一道「新增调用点不得悄悄溜进来」的哨兵：数字对不上就红，
+ # 逼人去确认新调用点是否持锁，而不是默认它安全。
+-EXPECT_CALL_SITES="${EXPECT_CALL_SITES:-19}"
++EXPECT_CALL_SITES="${EXPECT_CALL_SITES:-20}"
+ 
+ TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ fail=0
 diff --git a/server/leaderboard_scheduler.go b/server/leaderboard_scheduler.go
 index 26bdffe83..2fda897c4 100644
 --- a/server/leaderboard_scheduler.go
