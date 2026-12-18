@@ -133,7 +133,7 @@ func TestConfig(t *testing.T) {
 	}
 	for _, tc := range []struct{ key, value string }{
 		{EnvUDPAddr, "log.example"}, {EnvUDPAddr, ":9000"}, {EnvUDPAddr, "h:0"}, {EnvUDPAddr, "h:65536"}, {EnvUDPAddr, "h:udp"},
-		{EnvOnlineInterval, "0"}, {EnvOnlineInterval, "60s"}, {EnvReconnectWindow, "-1"}, {EnvShutdownTimeout, "61"}, {EnvTimezone, "Asia/Nowhere"},
+		{EnvOnlineInterval, "0"}, {EnvOnlineInterval, "60s"}, {EnvReconnectWindow, "-1"}, {EnvShutdownTimeout, "61"}, {EnvRegisterNumInterval, "9"}, {EnvRegisterNumNodes, "*,n1"}, {EnvTimezone, "Asia/Nowhere"},
 	} {
 		env := map[string]string{EnvUDPAddr: "h:1"}
 		env[tc.key] = tc.value
@@ -290,6 +290,101 @@ func TestOnlineCount(t *testing.T) {
 	h.expect(tableOnline,
 		"onlinecnt|2026-12-18 20:02:00|Apple|1797595320|||7 001|0|1|0|1|1|",
 		"onlinecnt|2026-12-18 20:02:00|Guest|1797595320|||7 001|1|0|0|2|2|")
+}
+
+func TestRegisterNumPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		nodes string
+		count int64
+		want  []string // registernum per line.
+	}{
+		{"n1", -1, []string{"", ""}}, // Not counted yet: empty, not 0.
+		{"n1", 0, []string{"0", ""}},
+		{"n1", 42, []string{"42", ""}}, // Once per interval even with several channels.
+		{"*", 42, []string{"42", "42"}},
+	} {
+		h := newHarness(t, map[string]string{EnvRegisterNumNodes: tc.nodes})
+		h.sessions["s1"] = liveSession{"u1", map[string]string{varChannel: "A"}}
+		h.sessions["s2"] = liveSession{"u2", map[string]string{varChannel: "B"}}
+		h.m.registerNum.Store(tc.count)
+		h.advance(time.Minute)
+		var got []string
+		for _, l := range h.take(tableOnline) {
+			got = append(got, l[strings.LastIndex(l, "|")+1:])
+		}
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("%s %d: got %q, want %q", tc.nodes, tc.count, got, tc.want)
+		}
+	}
+}
+
+func TestRegisterNumKeepsPreviousValueOnError(t *testing.T) {
+	h := newHarness(t, nil)
+	var fail error
+	h.m.countRegistered = func(ctx context.Context) (int64, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("the count must have a timeout")
+		}
+		return 7, fail
+	}
+	fail = errors.New("timeout")
+	h.m.refreshRegisterNum(context.Background())
+	if n := h.m.registerNum.Load(); n != -1 {
+		t.Fatalf("got %d", n)
+	}
+	fail = nil
+	h.m.refreshRegisterNum(context.Background())
+	fail = errors.New("timeout")
+	h.m.refreshRegisterNum(context.Background())
+	if n := h.m.registerNum.Load(); n != 7 {
+		t.Fatalf("got %d", n)
+	}
+}
+
+// Only configured nodes count, and a count that hangs delays neither online lines nor shutdown.
+func TestRegisterNumNodeSelectionAndHang(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	for _, tc := range []struct {
+		nodes   string
+		counted bool
+	}{{"", false}, {"n2", false}, {"n2, n1", true}, {"*", true}} {
+		started := make(chan struct{}, 1)
+		released := make(chan struct{}, 1)
+		m, err := New(Options{Logger: testLogger{}, Node: "n1",
+			Env:           map[string]string{EnvUDPAddr: pc.LocalAddr().String(), EnvOnlineInterval: "1", EnvRegisterNumNodes: tc.nodes},
+			RangeSessions: func(func(string, map[string]string) bool) {},
+			Count:         func(string, map[string]string, int64) {},
+			CountRegistered: func(ctx context.Context) (int64, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				released <- struct{}{}
+				return 0, ctx.Err()
+			}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 2048)
+		_ = pc.SetReadDeadline(time.Now().Add(10 * time.Second))
+		n, _, err := pc.ReadFrom(buf)
+		if err != nil || !strings.HasSuffix(string(buf[:n]), "|0|0|") {
+			t.Fatalf("%q: want an online line without registernum, got %q %v", tc.nodes, buf[:n], err)
+		}
+		if (len(started) == 1) != tc.counted {
+			t.Fatalf("%q: counted=%v, want %v", tc.nodes, len(started) == 1, tc.counted)
+		}
+		m.Shutdown(context.Background())
+		if tc.counted {
+			select {
+			case <-released:
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown must cancel a running count")
+			}
+		}
+	}
 }
 
 func TestOnlineCountAlignedToWallClock(t *testing.T) {

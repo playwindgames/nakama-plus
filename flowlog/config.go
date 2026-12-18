@@ -19,6 +19,13 @@ const (
 	EnvShutdownTimeout = "flowlog_shutdown_timeout_sec" // Upper bound for flushing logouts on shutdown. Default 5.
 	EnvTimezone        = "flowlog_timezone"             // Timezone of dtEventTime. Default Asia/Taipei (UTC+8).
 	EnvZoneAreaID      = "flowlog_zone_area_id"         // zoneareaid column of the online count line.
+
+	// Who fills registernum, the number of registered accounts, in the online count line:
+	//   empty        nobody (default)
+	//   node names   comma separated; each listed node fills it on one line per interval, so a receiver can sum lines
+	//   *            every node fills it on every line, for a receiver that reads the latest line
+	EnvRegisterNumNodes    = "flowlog_registernum_nodes"
+	EnvRegisterNumInterval = "flowlog_registernum_interval_sec" // Interval between counts. Default 600.
 )
 
 type config struct {
@@ -28,6 +35,10 @@ type config struct {
 	shutdownTimeout time.Duration
 	location        *time.Location
 	zoneAreaID      string
+
+	registerNumEveryLine bool
+	registerNumNodes     map[string]bool
+	registerNumInterval  time.Duration
 }
 
 // parseConfig returns nil if the module is disabled. Every error names the offending key.
@@ -53,6 +64,22 @@ func parseConfig(env map[string]string) (*config, error) {
 	}
 	if c.shutdownTimeout, err = parseSeconds(env, EnvShutdownTimeout, 5, 1, 60); err != nil {
 		return nil, err
+	}
+	if c.registerNumInterval, err = parseSeconds(env, EnvRegisterNumInterval, 600, 10, 86400); err != nil {
+		return nil, err
+	}
+	c.registerNumNodes = make(map[string]bool)
+	for _, name := range strings.Split(env[EnvRegisterNumNodes], ",") {
+		switch name = strings.TrimSpace(name); name {
+		case "":
+		case "*":
+			c.registerNumEveryLine = true
+		default:
+			c.registerNumNodes[name] = true
+		}
+	}
+	if c.registerNumEveryLine && len(c.registerNumNodes) > 0 {
+		return nil, fmt.Errorf("flowlog: %s must be either * or a list of node names, got %q", EnvRegisterNumNodes, env[EnvRegisterNumNodes])
 	}
 	tz := strings.TrimSpace(env[EnvTimezone])
 	if tz == "" {

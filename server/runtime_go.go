@@ -3803,12 +3803,18 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
 	flowlogModule, err := flowlog.New(flowlog.Options{
 		Logger: runtimeLogger,
 		Env:    env,
+		Node:   node,
 		RangeSessions: func(fn func(userID string, vars map[string]string) bool) {
 			sessionRegistry.Range(func(session Session) bool {
 				return fn(session.UserID().String(), session.Vars())
 			})
 		},
 		Count: metrics.CustomCounter,
+		CountRegistered: func(ctx context.Context) (int64, error) {
+			var n int64
+			err := db.QueryRowContext(ctx, "SELECT count(*) FROM users WHERE id <> '00000000-0000-0000-0000-000000000000'").Scan(&n)
+			return n, err
+		},
 	})
 	if err != nil {
 		startupLogger.Fatal("Invalid flowlog configuration", zap.Error(err))

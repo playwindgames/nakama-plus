@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/doublemo/nakama-common/api"
@@ -62,6 +63,8 @@ const (
 	// Bursts are paced so that a mass disconnect or a shutdown does not overflow the receiver's socket buffer.
 	burstLines = 100
 	burstPause = 10 * time.Millisecond
+
+	countTimeout = 30 * time.Second
 )
 
 var errNotConnected = errors.New("log server address is not resolved")
@@ -70,10 +73,14 @@ var errNotConnected = errors.New("log server address is not resolved")
 type Options struct {
 	Logger runtime.Logger
 	Env    map[string]string
+	// Node is the name of this server.
+	Node string
 	// RangeSessions calls fn for every live session on this node until fn returns false.
 	RangeSessions func(fn func(userID string, vars map[string]string) bool)
 	// Count adds delta to a custom metrics counter.
 	Count func(name string, tags map[string]string, delta int64)
+	// CountRegistered returns the number of registered accounts. It may scan a large table.
+	CountRegistered func(ctx context.Context) (int64, error)
 }
 
 // player is someone whose login line was sent and whose logout line is still owed.
@@ -91,6 +98,9 @@ type Module struct {
 	rangeSessions func(fn func(userID string, vars map[string]string) bool)
 	count         func(name string, tags map[string]string, delta int64)
 	now           func() time.Time
+
+	countRegistered func(ctx context.Context) (int64, error)
+	registerNum     atomic.Int64 // Negative until the first count succeeds.
 
 	// write sends one datagram. Replaced in tests.
 	write func(payload []byte) error
@@ -125,6 +135,9 @@ func New(opts Options) (*Module, error) {
 	// A log server that cannot be resolved must not keep the game server from starting; the loop keeps retrying.
 	m.dial()
 	go m.loop()
+	if c.registerNumEveryLine || c.registerNumNodes[opts.Node] {
+		go m.registerNumLoop()
+	}
 	opts.Logger.Info("flowlog enabled: udp %s, online interval %s, reconnect window %s, timezone %s", c.addr, c.onlineInterval, c.reconnectWindow, c.location)
 	return m, nil
 }
@@ -139,7 +152,10 @@ func newModule(c *config, opts Options) *Module {
 		players:       make(map[string]*player),
 		stopCh:        make(chan struct{}),
 		doneCh:        make(chan struct{}),
+
+		countRegistered: opts.CountRegistered,
 	}
+	m.registerNum.Store(-1)
 	m.nextOnline = nextBoundary(m.now(), c.onlineInterval)
 	return m
 }
@@ -242,6 +258,44 @@ func (m *Module) loop() {
 	}
 }
 
+// registerNumLoop counts in its own goroutine, so a slow count never delays an online count line.
+func (m *Module) registerNumLoop() {
+	ctx, cancelFn := context.WithCancel(context.Background())
+	defer cancelFn()
+	go func() {
+		select {
+		case <-m.stopCh:
+			cancelFn()
+		case <-ctx.Done():
+		}
+	}()
+	ticker := time.NewTicker(m.config.registerNumInterval)
+	defer ticker.Stop()
+	for {
+		m.refreshRegisterNum(ctx)
+		select {
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (m *Module) refreshRegisterNum(ctx context.Context) {
+	countCtx, cancelFn := context.WithTimeout(ctx, countTimeout)
+	defer cancelFn()
+	start := time.Now()
+	n, err := m.countRegistered(countCtx)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.logger.Warn("flowlog: counting registered accounts failed after %s, keeping the previous value: %v", time.Since(start), err)
+		}
+		return
+	}
+	m.registerNum.Store(n)
+	m.logger.Debug("flowlog: counted %d registered accounts in %s", n, time.Since(start))
+}
+
 // safeTick keeps a bug in this module from taking the game server down.
 func (m *Module) safeTick() {
 	defer func() {
@@ -302,7 +356,8 @@ func (m *Module) onlinePlayers() map[string]string {
 //
 //	onlinecnt|dtEventTime|login_channel|timekey|country|countryID|zoneareaid|ios|android|pc|all|onlinecnt|registernum
 //
-// country and countryID need an IP database and are empty, as is registernum.
+// country and countryID need an IP database and are empty. registernum is empty unless this node is configured to fill
+// it and has counted at least once; it is never reported as 0 for lack of a value.
 func (m *Module) onlineLines(online, platforms map[string]string, now time.Time) []string {
 	type counts struct{ ios, android, pc, all int }
 	byChannel := make(map[string]*counts)
@@ -332,12 +387,16 @@ func (m *Module) onlineLines(online, platforms map[string]string, now time.Time)
 	sort.Strings(channels)
 
 	lines := make([]string, 0, len(channels))
-	for _, channel := range channels {
+	for i, channel := range channels {
 		c := byChannel[channel]
+		registerNum := ""
+		if n := m.registerNum.Load(); n >= 0 && (i == 0 || m.config.registerNumEveryLine) {
+			registerNum = strconv.FormatInt(n, 10)
+		}
 		lines = append(lines, strings.Join([]string{
 			tableOnline, now.In(m.config.location).Format(timeLayout), channel, strconv.FormatInt(now.Unix(), 10),
 			"", "", m.config.zoneAreaID,
-			strconv.Itoa(c.ios), strconv.Itoa(c.android), strconv.Itoa(c.pc), strconv.Itoa(c.all), strconv.Itoa(c.all), "",
+			strconv.Itoa(c.ios), strconv.Itoa(c.android), strconv.Itoa(c.pc), strconv.Itoa(c.all), strconv.Itoa(c.all), registerNum,
 		}, "|"))
 	}
 	return lines
