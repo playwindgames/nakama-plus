@@ -20,6 +20,10 @@ const (
 	EnvTimezone        = "flowlog_timezone"             // Timezone of dtEventTime. Default Asia/Taipei (UTC+8).
 	EnvZoneAreaID      = "flowlog_zone_area_id"         // zoneareaid column of the online count line.
 
+	// Comma separated login channels that get an online count line of their own. Clients choose the value they report, so
+	// anything not listed is counted as "other". If empty, the login_channel column is left empty for everyone.
+	EnvChannels = "flowlog_channels"
+
 	// Who fills registernum, the number of registered accounts, in the online count line:
 	//   empty        nobody (default)
 	//   node names   comma separated; each listed node fills it on one line per interval, so a receiver can sum lines
@@ -35,6 +39,7 @@ type config struct {
 	shutdownTimeout time.Duration
 	location        *time.Location
 	zoneAreaID      string
+	channels        map[string]bool
 
 	registerNumEveryLine bool
 	registerNumNodes     map[string]bool
@@ -59,7 +64,7 @@ func parseConfig(env map[string]string) (*config, error) {
 	if c.onlineInterval, err = parseSeconds(env, EnvOnlineInterval, 60, 1, 3600); err != nil {
 		return nil, err
 	}
-	if c.reconnectWindow, err = parseSeconds(env, EnvReconnectWindow, 60, 0, 3600); err != nil {
+	if c.reconnectWindow, err = parseSeconds(env, EnvReconnectWindow, 60, 1, 3600); err != nil {
 		return nil, err
 	}
 	if c.shutdownTimeout, err = parseSeconds(env, EnvShutdownTimeout, 5, 1, 60); err != nil {
@@ -67,6 +72,16 @@ func parseConfig(env map[string]string) (*config, error) {
 	}
 	if c.registerNumInterval, err = parseSeconds(env, EnvRegisterNumInterval, 600, 10, 86400); err != nil {
 		return nil, err
+	}
+	c.channels = make(map[string]bool)
+	for _, name := range strings.Split(env[EnvChannels], ",") {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		if name != sanitizeField(name) {
+			return nil, fmt.Errorf("flowlog: %s must not contain separators or line breaks, got %q", EnvChannels, name)
+		}
+		c.channels[name] = true
 	}
 	c.registerNumNodes = make(map[string]bool)
 	for _, name := range strings.Split(env[EnvRegisterNumNodes], ",") {

@@ -26,6 +26,26 @@ func (l testLogger) WithField(string, interface{}) runtime.Logger     { return l
 func (l testLogger) WithFields(map[string]interface{}) runtime.Logger { return l }
 func (testLogger) Fields() map[string]interface{}                     { return nil }
 
+// recordingLogger keeps messages of level info and above.
+type recordingLogger struct {
+	testLogger
+	mu   sync.Mutex
+	info []string
+	warn []string
+}
+
+func (l *recordingLogger) Info(format string, v ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.info = append(l.info, fmt.Sprintf(format, v...))
+}
+
+func (l *recordingLogger) Warn(format string, v ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warn = append(l.warn, fmt.Sprintf(format, v...))
+}
+
 type liveSession struct {
 	userID string
 	vars   map[string]string
@@ -133,7 +153,7 @@ func TestConfig(t *testing.T) {
 	}
 	for _, tc := range []struct{ key, value string }{
 		{EnvUDPAddr, "log.example"}, {EnvUDPAddr, ":9000"}, {EnvUDPAddr, "h:0"}, {EnvUDPAddr, "h:65536"}, {EnvUDPAddr, "h:udp"},
-		{EnvOnlineInterval, "0"}, {EnvOnlineInterval, "60s"}, {EnvReconnectWindow, "-1"}, {EnvShutdownTimeout, "61"}, {EnvRegisterNumInterval, "9"}, {EnvRegisterNumNodes, "*,n1"}, {EnvTimezone, "Asia/Nowhere"},
+		{EnvOnlineInterval, "0"}, {EnvOnlineInterval, "60s"}, {EnvReconnectWindow, "0"}, {EnvChannels, "Guest,a|b"}, {EnvShutdownTimeout, "61"}, {EnvRegisterNumInterval, "9"}, {EnvRegisterNumNodes, "*,n1"}, {EnvTimezone, "Asia/Nowhere"},
 	} {
 		env := map[string]string{EnvUDPAddr: "h:1"}
 		env[tc.key] = tc.value
@@ -272,7 +292,7 @@ func TestLoginHandledAfterSessionEnded(t *testing.T) {
 }
 
 func TestOnlineCount(t *testing.T) {
-	h := newHarness(t, map[string]string{EnvZoneAreaID: "7|001"})
+	h := newHarness(t, map[string]string{EnvZoneAreaID: "7|001", EnvChannels: "Guest, Apple"})
 	h.advance(59 * time.Second)
 	h.expect(tableOnline)
 	h.advance(time.Second)
@@ -303,7 +323,7 @@ func TestRegisterNumPlacement(t *testing.T) {
 		{"n1", 42, []string{"42", ""}}, // Once per interval even with several channels.
 		{"*", 42, []string{"42", "42"}},
 	} {
-		h := newHarness(t, map[string]string{EnvRegisterNumNodes: tc.nodes})
+		h := newHarness(t, map[string]string{EnvRegisterNumNodes: tc.nodes, EnvChannels: "A,B"})
 		h.sessions["s1"] = liveSession{"u1", map[string]string{varChannel: "A"}}
 		h.sessions["s2"] = liveSession{"u2", map[string]string{varChannel: "B"}}
 		h.m.registerNum.Store(tc.count)
@@ -650,5 +670,200 @@ func TestConcurrentUse(t *testing.T) {
 	}
 	if balance != 0 {
 		t.Fatalf("%d logins without a logout", balance)
+	}
+}
+
+// Ticks may overlap the stop signal more than once; each must keep what the previous one could not send.
+func TestShutdownKeepsLogoutsOfTwoInterruptedTicks(t *testing.T) {
+	h := newHarness(t, nil)
+	for i := 0; i < 3*burstLines; i++ {
+		h.login("a" + strconv.Itoa(i))
+	}
+	h.advance(time.Second)
+	for i := 0; i < 3*burstLines; i++ {
+		h.login("b" + strconv.Itoa(i))
+	}
+	h.advance(time.Second)
+	h.lines = nil
+	close(h.m.stopCh)
+	h.m.stopOnce.Do(func() {})
+	h.advance(59 * time.Second) // The window of the first group closes.
+	h.advance(time.Second)      // The window of the second group closes.
+	h.m.Shutdown(context.Background())
+	seen := map[string]int{}
+	for _, l := range h.take(tableLogout) {
+		seen[strings.Split(l, "|")[3]]++
+	}
+	if len(seen) != 6*burstLines {
+		t.Fatalf("got logouts of %d players, want %d", len(seen), 6*burstLines)
+	}
+	for user, n := range seen {
+		if n != 1 {
+			t.Fatalf("%s has %d logouts", user, n)
+		}
+	}
+}
+
+// Session variables are chosen by the client, so they must not be able to add lines or put text into them.
+func TestChannelsOutsideTheAllowListAreMerged(t *testing.T) {
+	for _, tc := range []struct{ allowed, want string }{
+		{"Guest,Apple", "=1,Apple=1,Guest=2,other=3000"},
+		{"", "=3004"}, // Nothing is known about any channel, so none is claimed.
+	} {
+		h := newHarness(t, map[string]string{EnvChannels: tc.allowed})
+		add := func(user, channel string) {
+			id := strconv.Itoa(len(h.sessions))
+			h.sessions[id] = liveSession{user, map[string]string{varChannel: channel}}
+		}
+		for i := 0; i < 3000; i++ {
+			add(fmt.Sprintf("x%d", i), fmt.Sprintf("%d%s", i, strings.Repeat("A", 100)))
+		}
+		add("none", "")
+		add("apple", "Apple")
+		add("guest", "Guest")
+		// Two sessions of one player: the known channel wins over an unknown or a missing one.
+		add("two", "Aaa")
+		add("two", "Guest")
+		add("two", "")
+		h.advance(time.Minute)
+		var got []string
+		for _, l := range h.take(tableOnline) {
+			cols := strings.Split(l, "|")
+			got = append(got, cols[2]+"="+cols[10])
+		}
+		if strings.Join(got, ",") != tc.want {
+			t.Errorf("%q: got %d lines %.200q, want %s", tc.allowed, len(got), got, tc.want)
+		}
+	}
+}
+
+// A receiver groups the lines of all nodes by time, so the time is the planned one, not that of the tick.
+func TestOnlineLineCarriesPlannedTime(t *testing.T) {
+	h := newHarness(t, nil)
+	line := func(at, timekey string) string { return "onlinecnt|" + at + "||" + timekey + "||||0|0|0|0|0|" }
+	h.advance(58 * time.Second)
+	h.advance(5 * time.Second)
+	h.expect(tableOnline, line("2026-12-18 20:01:00", "1797595260"))
+	// Minutes missed by a stalled loop are skipped, not made up with a count that was never taken.
+	h.advance(3*time.Minute + 10*time.Second)
+	h.expect(tableOnline, line("2026-12-18 20:04:00", "1797595440"))
+	h.advance(46 * time.Second)
+	h.expect(tableOnline)
+	h.advance(time.Second)
+	h.expect(tableOnline, line("2026-12-18 20:05:00", "1797595500"))
+}
+
+func TestOnlineLinesStopOnShutdown(t *testing.T) {
+	var channels []string
+	for i := 0; i < 5*burstLines; i++ {
+		channels = append(channels, "c"+strconv.Itoa(i))
+	}
+	h := newHarness(t, map[string]string{EnvChannels: strings.Join(channels, ",")})
+	for _, c := range channels {
+		h.sessions[c] = liveSession{"u" + c, map[string]string{varChannel: c}}
+	}
+	close(h.m.stopCh)
+	h.advance(time.Minute)
+	if n := len(h.take(tableOnline)); n == 0 || n >= len(channels) {
+		t.Fatalf("must stop early, sent %d", n)
+	}
+}
+
+func TestSendFailuresAreLoggedOncePerMinute(t *testing.T) {
+	h := newHarness(t, nil)
+	log := &recordingLogger{}
+	h.m.logger = log
+	fail := func(n int) {
+		h.writeErr = errors.New("refused")
+		for i := 0; i < n; i++ {
+			h.event(map[string]string{PropLine: "PlayerRegister|x"})
+		}
+		h.writeErr = nil
+	}
+	expect := func(want ...string) {
+		t.Helper()
+		if len(log.warn) != len(want) {
+			t.Fatalf("got %d warnings %.300q, want %d", len(log.warn), log.warn, len(want))
+		}
+		for i, w := range want {
+			if !strings.Contains(log.warn[i], w) {
+				t.Fatalf("got %q, want it to contain %q", log.warn[i], w)
+			}
+		}
+		log.warn = nil
+	}
+	fail(500)
+	expect(" 1 line")
+	h.advance(59 * time.Second)
+	expect()
+	h.advance(time.Second) // The rest is reported even though nothing fails any more.
+	expect(" 499 line")
+	h.advance(time.Hour)
+	expect()
+	fail(1)
+	expect(" 1 line")
+	fail(7)
+	h.m.Shutdown(context.Background())
+	expect(" 7 line")
+	if n := h.counts[metricSendErrors+"/"+tableRegister]; n != 508 {
+		t.Fatalf("every failure must be counted, got %d", n)
+	}
+}
+
+func TestSessionsWithoutUserAreNotCounted(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect("s1", "")
+	h.connect("s2", "00000000-0000-0000-0000-000000000000")
+	h.connect("s3", "u1")
+	h.advance(time.Minute)
+	if got := h.take(tableOnline); len(got) != 1 || !strings.HasSuffix(got[0], "|1|1|") {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestStartupLogTellsWhoReportsRegisterNum(t *testing.T) {
+	for nodes, want := range map[string]string{"": "registernum off", "n2": "registernum off", "n1,n2": "registernum on one line", "*": "registernum on every line"} {
+		log := &recordingLogger{}
+		m, err := New(Options{Logger: log, Node: "n1", Env: map[string]string{EnvUDPAddr: "127.0.0.1:9", EnvRegisterNumNodes: nodes},
+			RangeSessions:   func(func(string, map[string]string) bool) {},
+			Count:           func(string, map[string]string, int64) {},
+			CountRegistered: func(context.Context) (int64, error) { return 1, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(log.info) != 1 || !strings.Contains(log.info[0], want) {
+			t.Errorf("%q: got %q, want it to contain %q", nodes, log.info, want)
+		}
+		m.Shutdown(context.Background())
+	}
+}
+
+// A refused port is reported by the write that follows the lost line, and that write sends nothing itself.
+func TestLineIsResentAfterRefusal(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := pc.LocalAddr().String()
+	_ = pc.Close()
+	h := newHarness(t, map[string]string{EnvUDPAddr: addr})
+	h.m.write = h.m.writeUDP
+	h.m.dial()
+	h.event(map[string]string{PropLine: "PlayerRegister|lost"})
+	time.Sleep(100 * time.Millisecond) // For the refusal to arrive.
+	if pc, err = net.ListenPacket("udp", addr); err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	h.event(map[string]string{PropLine: "PlayerRegister|first"})
+	buf := make([]byte, 100)
+	_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "PlayerRegister|first" {
+		t.Fatalf("got %q %v", buf[:n], err)
+	}
+	// Both lines were handed to the network, and one of them is known to be lost.
+	if h.counts[metricSent+"/"+tableRegister] != 2 || h.counts[metricSendErrors+"/unknown"] != 1 || h.counts[metricSendErrors+"/"+tableRegister] != 0 {
+		t.Fatalf("got %v", h.counts)
 	}
 }

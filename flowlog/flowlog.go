@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/doublemo/nakama-common/api"
@@ -48,6 +49,11 @@ const (
 
 	// varChannel is the session variable the client sets on authentication to report its login channel.
 	varChannel = "channel"
+	// otherChannel stands for every channel that is not configured.
+	otherChannel = "other"
+
+	// noUserID is how the server formats a missing user ID.
+	noUserID = "00000000-0000-0000-0000-000000000000"
 
 	timeLayout = "2006-01-02 15:04:05"
 
@@ -66,6 +72,8 @@ const (
 	burstPause = 10 * time.Millisecond
 
 	countTimeout = 30 * time.Second
+
+	failureLogInterval = time.Minute
 )
 
 var errNotConnected = errors.New("log server address is not resolved")
@@ -118,6 +126,11 @@ type Module struct {
 	stale    bool // The last write failed, the address may have moved.
 	nextDial time.Time
 
+	failMu      sync.Mutex
+	failures    int // Not logged yet.
+	lastFailure error
+	nextFailLog time.Time
+
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	doneCh   chan struct{}
@@ -138,10 +151,16 @@ func New(opts Options) (*Module, error) {
 	// A log server that cannot be resolved must not keep the game server from starting; the loop keeps retrying.
 	m.dial()
 	go m.loop()
+	registerNum := "off"
 	if c.registerNumEveryLine || c.registerNumNodes[opts.Node] {
 		go m.registerNumLoop()
+		registerNum = "on one line per interval"
+		if c.registerNumEveryLine {
+			registerNum = "on every line"
+		}
 	}
-	opts.Logger.Info("flowlog enabled: udp %s, online interval %s, reconnect window %s, timezone %s", c.addr, c.onlineInterval, c.reconnectWindow, c.location)
+	opts.Logger.Info("flowlog enabled: udp %s, online interval %s, reconnect window %s, timezone %s, %d channels, node %s: registernum %s",
+		c.addr, c.onlineInterval, c.reconnectWindow, c.location, len(c.channels), opts.Node, registerNum)
 	return m, nil
 }
 
@@ -256,6 +275,12 @@ func (m *Module) loop() {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
+			// Both can be ready after a long tick, and select picks either.
+			select {
+			case <-m.stopCh:
+				return
+			default:
+			}
 			m.safeTick()
 		}
 	}
@@ -312,6 +337,7 @@ func (m *Module) safeTick() {
 
 // tick compares the players owed a logout with the live sessions, and sends the online count when it is due.
 func (m *Module) tick(now time.Time) {
+	m.logFailures(false)
 	online := m.onlinePlayers()
 
 	var logouts []string
@@ -334,12 +360,13 @@ func (m *Module) tick(now time.Time) {
 	m.mu.Unlock()
 
 	if sent := m.sendPaced(tableLogout, logouts, burstLines, m.stopCh); sent < len(logouts) {
-		m.backlog = logouts[sent:]
+		m.backlog = append(m.backlog, logouts[sent:]...)
 		return
 	}
 
 	if !now.Before(m.nextOnline) {
-		m.sendPaced(tableOnline, m.onlineLines(online, platforms, now), burstLines, nil)
+		// Nodes tick at different moments of a second. Lines carry the planned time, so a receiver can group by it.
+		m.sendPaced(tableOnline, m.onlineLines(online, platforms, now.Truncate(m.config.onlineInterval)), burstLines, m.stopCh)
 		m.nextOnline = nextBoundary(now, m.config.onlineInterval)
 	}
 }
@@ -348,13 +375,45 @@ func (m *Module) tick(now time.Time) {
 func (m *Module) onlinePlayers() map[string]string {
 	online := make(map[string]string)
 	m.rangeSessions(func(userID string, vars map[string]string) bool {
-		channel := sanitizeField(vars[varChannel])
-		if seen, ok := online[userID]; !ok || seen == "" || (channel != "" && channel < seen) {
+		if userID == "" || userID == noUserID {
+			return true
+		}
+		channel := m.channel(vars[varChannel])
+		if seen, ok := online[userID]; !ok || preferChannel(channel, seen) {
 			online[userID] = channel
 		}
 		return true
 	})
 	return online
+}
+
+// channel maps what a client reported to one of the configured channels.
+func (m *Module) channel(reported string) string {
+	switch {
+	case reported == "" || len(m.config.channels) == 0:
+		return ""
+	case m.config.channels[reported]:
+		return reported
+	}
+	return otherChannel
+}
+
+// preferChannel makes the channel of a player with several sessions independent of their order: a configured channel
+// wins over another one, which wins over none.
+func preferChannel(channel, over string) bool {
+	rank := func(c string) int {
+		switch c {
+		case "":
+			return 2
+		case otherChannel:
+			return 1
+		}
+		return 0
+	}
+	if a, b := rank(channel), rank(over); a != b {
+		return a < b
+	}
+	return channel < over
 }
 
 // onlineLines builds one line per login channel, or a single zero line so that a silent node can be told apart from an
@@ -417,6 +476,7 @@ func (m *Module) ShutdownTimeout() time.Duration {
 // before it exits, so this covers players who are online as well as those inside their reconnect window.
 func (m *Module) Shutdown(ctx context.Context) {
 	m.stopOnce.Do(func() { close(m.stopCh) })
+	defer m.logFailures(true)
 	select {
 	case <-m.doneCh:
 	case <-ctx.Done():
@@ -479,13 +539,43 @@ func (m *Module) sendPaced(table string, lines []string, burst int, cancel <-cha
 }
 
 func (m *Module) send(table, line string) {
-	tags := map[string]string{"table": metricTable(table)}
-	if err := m.write([]byte(line)); err != nil {
-		m.count(metricSendErrors, tags, 1)
-		m.logger.Warn("flowlog: failed to send a %s line: %v", metricTable(table), err)
+	err := m.write([]byte(line))
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		// This is about an earlier line, already counted as sent; the current one has not left yet. The table of the lost
+		// line is not known.
+		m.sendFailed("unknown", err)
+		err = m.write([]byte(line))
+	}
+	if err != nil {
+		m.sendFailed(metricTable(table), err)
 		return
 	}
-	m.count(metricSent, tags, 1)
+	m.count(metricSent, map[string]string{"table": metricTable(table)}, 1)
+}
+
+func (m *Module) sendFailed(table string, err error) {
+	m.count(metricSendErrors, map[string]string{"table": table}, 1)
+	m.failMu.Lock()
+	m.failures++
+	m.lastFailure = err
+	m.failMu.Unlock()
+	m.logFailures(false)
+}
+
+// logFailures sums up failed lines in at most one warning per interval, because an unreachable log server fails every
+// line. The loop calls it as well, so the last failures of a series are not left out.
+func (m *Module) logFailures(force bool) {
+	now := m.now()
+	m.failMu.Lock()
+	n, err := m.failures, m.lastFailure
+	if n == 0 || (!force && now.Before(m.nextFailLog)) {
+		m.failMu.Unlock()
+		return
+	}
+	m.failures = 0
+	m.nextFailLog = now.Add(failureLogInterval)
+	m.failMu.Unlock()
+	m.logger.Warn("flowlog: %d line(s) lost since the last warning of this kind, most recent error: %v", n, err)
 }
 
 func (m *Module) reject(table, reason, detail string) {
@@ -543,7 +633,7 @@ func (m *Module) writeUDP(payload []byte) error {
 	return err
 }
 
-// nextBoundary aligns online counts to the wall clock, so lines from different nodes carry the same time.
+// nextBoundary aligns online counts to the wall clock.
 func nextBoundary(now time.Time, interval time.Duration) time.Time {
 	return now.Truncate(interval).Add(interval)
 }
