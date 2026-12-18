@@ -60,8 +60,9 @@ const (
 	dialTimeout   = 2 * time.Second
 	redialBackoff = 30 * time.Second
 
-	// Bursts are paced so that a mass disconnect or a shutdown does not overflow the receiver's socket buffer.
-	burstLines = 100
+	// Lines are paced at 2000 per second, because UDP has no back pressure: a default Linux receive buffer holds only a
+	// few hundred lines, and whatever a mass disconnect or a shutdown sends beyond that is lost without an error.
+	burstLines = 20
 	burstPause = 10 * time.Millisecond
 
 	countTimeout = 30 * time.Second
@@ -110,9 +111,11 @@ type Module struct {
 	closed  bool               // Set on shutdown: nothing will observe later logins, so their logout is sent right away.
 
 	nextOnline time.Time // Only used by the loop.
+	backlog    []string  // Logout lines the loop had no time to send. Only used by the loop, then by Shutdown.
 
 	connMu   sync.Mutex
 	conn     net.Conn
+	stale    bool // The last write failed, the address may have moved.
 	nextDial time.Time
 
 	stopOnce sync.Once
@@ -330,10 +333,13 @@ func (m *Module) tick(now time.Time) {
 	}
 	m.mu.Unlock()
 
-	m.sendPaced(tableLogout, logouts, nil)
+	if sent := m.sendPaced(tableLogout, logouts, burstLines, m.stopCh); sent < len(logouts) {
+		m.backlog = logouts[sent:]
+		return
+	}
 
 	if !now.Before(m.nextOnline) {
-		m.sendPaced(tableOnline, m.onlineLines(online, platforms, now), nil)
+		m.sendPaced(tableOnline, m.onlineLines(online, platforms, now), burstLines, nil)
 		m.nextOnline = nextBoundary(now, m.config.onlineInterval)
 	}
 }
@@ -416,10 +422,16 @@ func (m *Module) Shutdown(ctx context.Context) {
 	case <-ctx.Done():
 	}
 
+	var lines []string
+	select {
+	case <-m.doneCh:
+		lines = m.backlog
+	default: // The loop is still running and owns the backlog.
+	}
+
 	now := m.now()
 	m.mu.Lock()
 	m.closed = true
-	lines := make([]string, 0, len(m.players))
 	for _, p := range m.players {
 		at := p.absentSince
 		if at.IsZero() {
@@ -430,17 +442,31 @@ func (m *Module) Shutdown(ctx context.Context) {
 	m.players = make(map[string]*player)
 	m.mu.Unlock()
 
-	if handled := m.sendPaced(tableLogout, lines, ctx.Done()); handled < len(lines) {
+	burst := burstLines
+	if deadline, ok := ctx.Deadline(); ok {
+		burst = shutdownBurst(len(lines), time.Until(deadline))
+	}
+	if handled := m.sendPaced(tableLogout, lines, burst, ctx.Done()); handled < len(lines) {
 		m.logger.Warn("flowlog shutdown timed out: %d of %d logout lines were not sent", len(lines)-handled, len(lines))
 		return
 	}
 	m.logger.Info("flowlog shutdown: flushed %d logout lines", len(lines))
 }
 
+// shutdownBurst keeps the normal pace if all lines fit into the time left, and only then goes as fast as it has to.
+func shutdownBurst(lines int, left time.Duration) int {
+	// A fifth of the time is kept as a margin for pauses that take longer than requested.
+	bursts := int(left * 4 / 5 / burstPause)
+	if bursts < 1 {
+		bursts = 1
+	}
+	return max(burstLines, (lines+bursts-1)/bursts)
+}
+
 // sendPaced returns how many lines were handled before cancel fired.
-func (m *Module) sendPaced(table string, lines []string, cancel <-chan struct{}) int {
+func (m *Module) sendPaced(table string, lines []string, burst int, cancel <-chan struct{}) int {
 	for i, line := range lines {
-		if i > 0 && i%burstLines == 0 {
+		if i > 0 && i%burst == 0 {
 			select {
 			case <-cancel:
 				return i
@@ -478,7 +504,7 @@ func metricTable(table string) string {
 
 func (m *Module) dial() {
 	m.connMu.Lock()
-	needed := m.conn == nil && !m.now().Before(m.nextDial)
+	needed := (m.conn == nil || m.stale) && !m.now().Before(m.nextDial)
 	if needed {
 		m.nextDial = m.now().Add(redialBackoff)
 	}
@@ -492,8 +518,12 @@ func (m *Module) dial() {
 		return
 	}
 	m.connMu.Lock()
-	m.conn = conn
+	old := m.conn
+	m.conn, m.stale = conn, false
 	m.connMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
 }
 
 func (m *Module) writeUDP(payload []byte) error {
@@ -504,6 +534,12 @@ func (m *Module) writeUDP(payload []byte) error {
 		return errNotConnected
 	}
 	_, err := conn.Write(payload)
+	if err != nil {
+		// Keep using the connection, a refused port may come back, but let the loop resolve the address again.
+		m.connMu.Lock()
+		m.stale = true
+		m.connMu.Unlock()
+	}
 	return err
 }
 

@@ -432,6 +432,62 @@ func TestShutdownIsBounded(t *testing.T) {
 	}
 }
 
+func TestShutdownBurst(t *testing.T) {
+	for _, tc := range []struct {
+		lines int
+		left  time.Duration
+		want  int
+	}{{0, 5 * time.Second, 20}, {2000, 5 * time.Second, 20}, {8000, 5 * time.Second, 20}, {40000, 5 * time.Second, 100}, {100, 0, 100}} {
+		if got := shutdownBurst(tc.lines, tc.left); got != tc.want {
+			t.Errorf("%d lines in %s: got %d, want %d", tc.lines, tc.left, got, tc.want)
+		}
+	}
+}
+
+// The server is told to stop while the loop is still pacing out a mass disconnect.
+func TestShutdownTakesOverInterruptedLogouts(t *testing.T) {
+	h := newHarness(t, nil)
+	for i := 0; i < 3*burstLines; i++ {
+		h.login("u" + strconv.Itoa(i))
+	}
+	h.advance(time.Second)
+	h.lines = nil
+	close(h.m.stopCh)
+	h.m.stopOnce.Do(func() {})
+	h.advance(time.Minute)
+	if n := len(h.lines); n == 0 || n >= 3*burstLines {
+		t.Fatalf("the loop must stop early, sent %d", n)
+	}
+	h.m.Shutdown(context.Background())
+	if n := len(h.take(tableLogout)); n != 3*burstLines {
+		t.Fatalf("got %d logouts, want %d", n, 3*burstLines)
+	}
+}
+
+func TestRedialAfterWriteError(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	h := newHarness(t, map[string]string{EnvUDPAddr: pc.LocalAddr().String()})
+	h.m.dial()
+	first := h.m.conn
+	_ = first.Close() // Every write on it fails from now on.
+	if err := h.m.writeUDP([]byte("x")); err == nil {
+		t.Fatal("want an error")
+	}
+	h.m.dial()
+	if h.m.conn != first {
+		t.Fatal("must wait for the backoff")
+	}
+	h.now = h.now.Add(redialBackoff)
+	h.m.dial()
+	if err := h.m.writeUDP([]byte("x")); err != nil || h.m.conn == first {
+		t.Fatalf("must have reconnected: %v", err)
+	}
+}
+
 func TestExternalEventsAreIgnored(t *testing.T) {
 	h := newHarness(t, nil)
 	h.m.OnEvent(context.Background(), nil, &api.Event{Name: EventName, External: true, Properties: loginProps("u1", "forged")})
