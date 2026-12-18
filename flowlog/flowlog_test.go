@@ -1,0 +1,503 @@
+package flowlog
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/doublemo/nakama-common/api"
+	"github.com/doublemo/nakama-common/runtime"
+)
+
+type testLogger struct{}
+
+func (testLogger) Debug(string, ...interface{})                       {}
+func (testLogger) Info(string, ...interface{})                        {}
+func (testLogger) Warn(string, ...interface{})                        {}
+func (testLogger) Error(string, ...interface{})                       {}
+func (l testLogger) WithField(string, interface{}) runtime.Logger     { return l }
+func (l testLogger) WithFields(map[string]interface{}) runtime.Logger { return l }
+func (testLogger) Fields() map[string]interface{}                     { return nil }
+
+type liveSession struct {
+	userID string
+	vars   map[string]string
+}
+
+type harness struct {
+	t        *testing.T
+	m        *Module
+	mu       sync.Mutex
+	now      time.Time
+	sessions map[string]liveSession // By session ID.
+	lines    []string
+	counts   map[string]int64
+	writeErr error
+}
+
+// 2026-12-18 12:00:00 UTC = 20:00:00 in Taipei.
+var testStart = time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+func newHarness(t *testing.T, env map[string]string) *harness {
+	t.Helper()
+	h := &harness{t: t, now: testStart, sessions: map[string]liveSession{}, counts: map[string]int64{}}
+	full := map[string]string{EnvUDPAddr: "127.0.0.1:9"}
+	for k, v := range env {
+		full[k] = v
+	}
+	c, err := parseConfig(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.m = newModule(c, Options{
+		Logger: testLogger{},
+		RangeSessions: func(fn func(string, map[string]string) bool) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			for _, s := range h.sessions {
+				if !fn(s.userID, s.vars) {
+					return
+				}
+			}
+		},
+		Count: func(name string, tags map[string]string, delta int64) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.counts[name+"/"+tags["table"]] += delta
+		},
+	})
+	h.m.now = func() time.Time { return h.now }
+	h.m.nextOnline = nextBoundary(h.now, c.onlineInterval)
+	h.m.write = func(b []byte) error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.writeErr != nil {
+			return h.writeErr
+		}
+		h.lines = append(h.lines, string(b))
+		return nil
+	}
+	close(h.m.doneCh) // The loop is not running; tests call tick directly.
+	return h
+}
+
+func (h *harness) connect(sid, userID string) { h.sessions[sid] = liveSession{userID: userID} }
+func (h *harness) disconnect(sid string)      { delete(h.sessions, sid) }
+func (h *harness) advance(d time.Duration)    { h.now = h.now.Add(d); h.m.tick(h.now) }
+func (h *harness) event(props map[string]string) {
+	h.m.OnEvent(context.Background(), nil, &api.Event{Name: EventName, Properties: props})
+}
+
+func loginProps(userID, name string) map[string]string {
+	return map[string]string{
+		PropLine: "PlayerLogin|srv|2026-12-18 20:00:00|" + userID + "|" + name + "|1797595200", PropCols: "6",
+		PropUserID: userID, PropTimeCol: "2", PropTimekeyCol: "5", PropPlatform: "ios",
+	}
+}
+
+func (h *harness) login(userID string) { h.event(loginProps(userID, "Nina")) }
+
+// take returns the lines of one table and forgets everything sent so far.
+func (h *harness) take(table string) []string {
+	var out []string
+	for _, l := range h.lines {
+		if strings.HasPrefix(l, table+"|") {
+			out = append(out, l)
+		}
+	}
+	h.lines = nil
+	return out
+}
+
+func (h *harness) expect(table string, want ...string) {
+	h.t.Helper()
+	if got := h.take(table); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		h.t.Fatalf("%s lines:\n got %q\nwant %q", table, got, want)
+	}
+}
+
+func TestConfig(t *testing.T) {
+	if c, err := parseConfig(map[string]string{EnvTimezone: "nope"}); c != nil || err != nil {
+		t.Fatalf("no address must disable the module, got %v %v", c, err)
+	}
+	c, err := parseConfig(map[string]string{EnvUDPAddr: " log.example:9000 "})
+	if err != nil || c.addr != "log.example:9000" || c.onlineInterval != time.Minute || c.reconnectWindow != time.Minute || c.shutdownTimeout != 5*time.Second || c.location.String() != "Asia/Taipei" {
+		t.Fatalf("unexpected defaults: %+v %v", c, err)
+	}
+	for _, tc := range []struct{ key, value string }{
+		{EnvUDPAddr, "log.example"}, {EnvUDPAddr, ":9000"}, {EnvUDPAddr, "h:0"}, {EnvUDPAddr, "h:65536"}, {EnvUDPAddr, "h:udp"},
+		{EnvOnlineInterval, "0"}, {EnvOnlineInterval, "60s"}, {EnvReconnectWindow, "-1"}, {EnvShutdownTimeout, "61"}, {EnvTimezone, "Asia/Nowhere"},
+	} {
+		env := map[string]string{EnvUDPAddr: "h:1"}
+		env[tc.key] = tc.value
+		if _, err := parseConfig(env); err == nil || !strings.Contains(err.Error(), tc.key) {
+			t.Errorf("%s=%q: error must name the key, got %v", tc.key, tc.value, err)
+		}
+	}
+}
+
+func TestNewDisabledWithoutAddress(t *testing.T) {
+	if m, err := New(Options{Logger: testLogger{}}); m != nil || err != nil {
+		t.Fatalf("got %v %v", m, err)
+	}
+}
+
+func TestUnresolvableAddressDoesNotBlockStartup(t *testing.T) {
+	counts := map[string]int64{}
+	var mu sync.Mutex
+	m, err := New(Options{Logger: testLogger{}, Env: map[string]string{EnvUDPAddr: "flowlog.invalid:9000"},
+		RangeSessions: func(func(string, map[string]string) bool) {},
+		Count:         func(n string, _ map[string]string, d int64) { mu.Lock(); counts[n] += d; mu.Unlock() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.OnEvent(context.Background(), nil, &api.Event{Name: EventName, Properties: map[string]string{PropLine: "PlayerRegister|a"}})
+	m.Shutdown(context.Background())
+	mu.Lock()
+	defer mu.Unlock()
+	if counts[metricSendErrors] != 1 {
+		t.Fatalf("unsent line must be counted: %v", counts)
+	}
+}
+
+func TestLoginThenLogoutAfterWindow(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect("s1", "u1")
+	h.login("u1")
+	h.expect(tableLogin, "PlayerLogin|srv|2026-12-18 20:00:00|u1|Nina|1797595200")
+	h.advance(10 * time.Second)
+	h.disconnect("s1")
+	h.advance(time.Second) // Noticed gone at 20:00:11.
+	h.advance(59 * time.Second)
+	h.expect(tableLogout)
+	h.advance(time.Second)
+	// The logout carries the time the player left, not the time the window closed.
+	h.expect(tableLogout, "PlayerLogout|srv|2026-12-18 20:00:11|u1|Nina|1797595211")
+	h.advance(time.Hour)
+	h.expect(tableLogout)
+}
+
+func TestReconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		gone           time.Duration
+		logins, logout int
+	}{{"within window", 59 * time.Second, 0, 0}, {"after window", 61 * time.Second, 1, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			h.connect("s1", "u1")
+			h.login("u1")
+			h.disconnect("s1")
+			h.advance(time.Second)
+			h.lines = nil
+			h.now = h.now.Add(tc.gone) // No tick: the login itself has to notice the expired window.
+			h.connect("s2", "u1")
+			h.login("u1")
+			logins, logouts := 0, 0
+			for _, l := range h.lines {
+				if strings.HasPrefix(l, tableLogin+"|") {
+					logins++
+				} else if strings.HasPrefix(l, tableLogout+"|") {
+					logouts++
+				}
+			}
+			if logins != tc.logins || logouts != tc.logout {
+				t.Fatalf("got %d logins %d logouts: %q", logins, logouts, h.lines)
+			}
+			h.lines = nil
+			h.advance(time.Hour)
+			h.expect(tableLogout) // Still online.
+		})
+	}
+}
+
+func TestReconnectWithoutNewLoginCancelsLogout(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect("s1", "u1")
+	h.login("u1")
+	h.disconnect("s1")
+	h.advance(time.Second)
+	h.connect("s2", "u1")
+	h.advance(30 * time.Second)
+	h.advance(time.Hour)
+	h.expect(tableLogout)
+
+	// A later departure starts a window of its own instead of continuing the earlier one.
+	h.disconnect("s2")
+	h.advance(time.Second)
+	h.expect(tableLogout)
+	h.advance(time.Minute)
+	h.expect(tableLogout, "PlayerLogout|srv|2026-12-18 21:00:32|u1|Nina|1797598832")
+}
+
+func TestTwoSessionsOfOnePlayer(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect("s1", "u1")
+	h.login("u1")
+	h.connect("s2", "u1")
+	h.login("u1")
+	if got := h.take(tableLogin); len(got) != 1 {
+		t.Fatalf("want one login, got %q", got)
+	}
+	h.disconnect("s1")
+	h.advance(5 * time.Minute)
+	if got := h.take(tableOnline); len(got) != 1 || !strings.HasSuffix(got[0], "|1|0|0|1|1|") {
+		t.Fatalf("two sessions must count as one player: %q", got)
+	}
+	h.expect(tableLogout)
+	h.disconnect("s2")
+	h.advance(time.Second)
+	h.advance(time.Minute)
+	if got := h.take(tableLogout); len(got) != 1 {
+		t.Fatalf("want one logout, got %q", got)
+	}
+}
+
+// The login event is handled after the player has already left, so no end notification will ever follow it.
+func TestLoginHandledAfterSessionEnded(t *testing.T) {
+	h := newHarness(t, nil)
+	h.login("u1")
+	h.advance(time.Second)
+	h.advance(time.Minute)
+	if got := h.take(tableLogout); len(got) != 1 {
+		t.Fatalf("want one logout, got %q", got)
+	}
+}
+
+func TestOnlineCount(t *testing.T) {
+	h := newHarness(t, map[string]string{EnvZoneAreaID: "7|001"})
+	h.advance(59 * time.Second)
+	h.expect(tableOnline)
+	h.advance(time.Second)
+	h.expect(tableOnline, "onlinecnt|2026-12-18 20:01:00||1797595260|||7 001|0|0|0|0|0|")
+
+	h.sessions["s1"] = liveSession{"u1", map[string]string{varChannel: "Guest"}}
+	h.sessions["s2"] = liveSession{"u2", map[string]string{varChannel: "Apple"}}
+	h.sessions["s3"] = liveSession{"u3", map[string]string{varChannel: "Guest"}} // Never logged in: platform unknown.
+	h.login("u1")
+	p := loginProps("u2", "Bo")
+	p[PropPlatform] = "Android"
+	h.event(p)
+	h.lines = nil
+	h.advance(time.Minute)
+	h.expect(tableOnline,
+		"onlinecnt|2026-12-18 20:02:00|Apple|1797595320|||7 001|0|1|0|1|1|",
+		"onlinecnt|2026-12-18 20:02:00|Guest|1797595320|||7 001|1|0|0|2|2|")
+}
+
+func TestOnlineCountAlignedToWallClock(t *testing.T) {
+	if got := nextBoundary(testStart.Add(17*time.Second), time.Minute); !got.Equal(testStart.Add(time.Minute)) {
+		t.Fatal(got)
+	}
+}
+
+func TestShutdownFlushesOnlineAndPending(t *testing.T) {
+	h := newHarness(t, nil)
+	h.connect("s1", "online")
+	h.login("online")
+	h.connect("s2", "pending")
+	h.login("pending")
+	h.disconnect("s2")
+	h.advance(time.Second)
+	h.now = h.now.Add(9 * time.Second)
+	h.lines = nil
+	h.m.Shutdown(context.Background())
+	got := strings.Join(h.take(tableLogout), "\n")
+	for _, want := range []string{"PlayerLogout|srv|2026-12-18 20:00:10|online|", "PlayerLogout|srv|2026-12-18 20:00:01|pending|"} {
+		if strings.Count(got, want) != 1 {
+			t.Fatalf("missing %q in %q", want, got)
+		}
+	}
+
+	// Sockets stay open until the process exits, so a login can still arrive.
+	h.login("late")
+	if len(h.lines) != 2 || !strings.HasPrefix(h.lines[0], tableLogin) || !strings.HasPrefix(h.lines[1], tableLogout) {
+		t.Fatalf("late login must be paired with a logout: %q", h.lines)
+	}
+}
+
+func TestShutdownIsBounded(t *testing.T) {
+	h := newHarness(t, nil)
+	for i := 0; i < 5*burstLines; i++ {
+		h.login("u" + strconv.Itoa(i))
+	}
+	h.lines = nil
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.m.Shutdown(ctx)
+	if n := len(h.take(tableLogout)); n == 0 || n >= 5*burstLines {
+		t.Fatalf("a cancelled shutdown must stop early, sent %d", n)
+	}
+}
+
+func TestExternalEventsAreIgnored(t *testing.T) {
+	h := newHarness(t, nil)
+	h.m.OnEvent(context.Background(), nil, &api.Event{Name: EventName, External: true, Properties: loginProps("u1", "forged")})
+	h.m.OnEvent(context.Background(), nil, &api.Event{Name: "other", Properties: loginProps("u1", "x")})
+	if len(h.lines) != 0 || len(h.m.players) != 0 {
+		t.Fatalf("got %q", h.lines)
+	}
+}
+
+func TestSeparatorsInsideFields(t *testing.T) {
+	h := newHarness(t, nil)
+	h.event(loginProps("u1", "a|b")) // Would shift every later column.
+	if len(h.lines) != 0 || h.counts[metricRejected+"/"+tableLogin] != 1 {
+		t.Fatalf("got %q %v", h.lines, h.counts)
+	}
+	h.event(loginProps("u1", "a\r\nb"))
+	h.expect(tableLogin, "PlayerLogin|srv|2026-12-18 20:00:00|u1|a  b|1797595200")
+}
+
+func TestOtherLinesAndBadLogin(t *testing.T) {
+	h := newHarness(t, nil)
+	h.event(map[string]string{PropLine: "PlayerRegister|x|y"})
+	h.expect(tableRegister, "PlayerRegister|x|y")
+	h.event(map[string]string{})
+	h.event(map[string]string{PropLine: "a|b", PropCols: "x"})
+	if len(h.lines) != 0 {
+		t.Fatalf("got %q", h.lines)
+	}
+	for _, key := range []string{PropUserID, PropTimeCol, PropTimekeyCol} {
+		p := loginProps("u1", "Nina")
+		p[key] = "0"
+		if key == PropUserID {
+			p[key] = ""
+		}
+		h.event(p)
+		if got := h.take(tableLogin); len(got) != 1 || len(h.m.players) != 0 {
+			t.Fatalf("bad %s: login must still be sent, without tracking: %q", key, got)
+		}
+	}
+}
+
+func TestSendErrorsAreCounted(t *testing.T) {
+	h := newHarness(t, nil)
+	h.writeErr = errors.New("refused")
+	h.login("u1")
+	h.writeErr = nil
+	h.event(map[string]string{PropLine: "PlayerRegister|x"})
+	if h.counts[metricSendErrors+"/"+tableLogin] != 1 || h.counts[metricSent+"/"+tableRegister] != 1 || h.counts[metricSent+"/"+tableLogin] != 0 {
+		t.Fatalf("got %v", h.counts)
+	}
+}
+
+func TestUDPEndToEnd(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	m, err := New(Options{Logger: testLogger{}, Env: map[string]string{EnvUDPAddr: pc.LocalAddr().String()},
+		RangeSessions: func(fn func(string, map[string]string) bool) { fn("u1", nil) }, Count: func(string, map[string]string, int64) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.OnEvent(context.Background(), nil, &api.Event{Name: EventName, Properties: loginProps("u1", "Nina")})
+	m.Shutdown(context.Background())
+	buf := make([]byte, 2048)
+	seen := map[string]int{}
+	for seen[tableLogin] == 0 || seen[tableLogout] == 0 {
+		_ = pc.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, _, err := pc.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("seen %v: %v", seen, err)
+		}
+		seen[strings.SplitN(string(buf[:n]), "|", 2)[0]]++
+	}
+}
+
+// Random connects, disconnects, logins and ticks. Invariants: logins and logouts strictly alternate per player, the
+// online count equals the distinct players with a live session, and shutdown leaves nobody without a logout.
+func TestRandomizedInvariants(t *testing.T) {
+	for seed := int64(0); seed < 300; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		h := newHarness(t, nil)
+		open := map[string]bool{}
+		nextSession := 0
+		check := func() {
+			for _, l := range h.lines {
+				cols := strings.Split(l, "|")
+				switch cols[0] {
+				case tableLogin, tableLogout:
+					if open[cols[3]] == (cols[0] == tableLogin) {
+						t.Fatalf("seed %d: unpaired %q", seed, l)
+					}
+					open[cols[3]] = cols[0] == tableLogin
+				case tableOnline:
+					distinct := map[string]bool{}
+					for _, s := range h.sessions {
+						distinct[s.userID] = true
+					}
+					if cols[10] != strconv.Itoa(len(distinct)) {
+						t.Fatalf("seed %d: online %s, want %d", seed, cols[10], len(distinct))
+					}
+				}
+			}
+			h.lines = nil
+		}
+		for step := 0; step < 400; step++ {
+			user := fmt.Sprintf("u%d", rng.Intn(6))
+			switch rng.Intn(5) {
+			case 0:
+				nextSession++
+				h.connect(strconv.Itoa(nextSession), user)
+				h.login(user)
+			case 1:
+				h.login(user) // Late, duplicated, or without any session.
+			case 2:
+				for sid := range h.sessions {
+					h.disconnect(sid)
+					break
+				}
+			default:
+				h.advance(time.Duration(rng.Intn(40)) * time.Second)
+			}
+			check()
+		}
+		h.m.Shutdown(context.Background())
+		check()
+		for user, stillOpen := range open {
+			if stillOpen {
+				t.Fatalf("seed %d: %s has no logout", seed, user)
+			}
+		}
+	}
+}
+
+func TestConcurrentUse(t *testing.T) {
+	h := newHarness(t, nil)
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				h.login(fmt.Sprintf("u%d", (w*31+i)%50))
+			}
+		}(w)
+	}
+	for i := 0; i < 50; i++ {
+		h.m.tick(testStart.Add(time.Duration(i) * time.Second))
+	}
+	h.m.Shutdown(context.Background())
+	wg.Wait()
+	balance := 0
+	for _, l := range h.lines {
+		if strings.HasPrefix(l, tableLogin+"|") {
+			balance++
+		} else if strings.HasPrefix(l, tableLogout+"|") {
+			balance--
+		}
+	}
+	if balance != 0 {
+		t.Fatalf("%d logins without a logout", balance)
+	}
+}

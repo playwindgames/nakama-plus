@@ -1,0 +1,464 @@
+// Package flowlog sends pipe-separated player activity lines to an external log server over UDP.
+//
+// Responsibilities are split with the game's runtime code:
+//
+//   - Runtime code (JS) owns the columns. It builds complete register and login lines and hands them over with
+//     nk.event("flowlog", {...}), see the Prop constants.
+//   - This module does what runtime code cannot: send UDP, send a logout line once a player is gone, and send the
+//     number of online players at a fixed interval.
+//
+// Who is online is always read from the live session registry. Session start/end events are deliberately not used:
+// they are handled by several workers without ordering, and are dropped when the event queue is full, so counters or
+// logouts derived from them would drift.
+package flowlog
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/doublemo/nakama-common/api"
+	"github.com/doublemo/nakama-common/runtime"
+)
+
+// EventName is the name of the custom event that carries a line.
+const EventName = "flowlog"
+
+// Properties of the custom event.
+const (
+	PropLine       = "line"        // Required. The complete line; the first column is the table name.
+	PropCols       = "cols"        // Optional. Expected column count; a line that does not match is rejected.
+	PropUserID     = "user_id"     // PlayerLogin only. The Nakama user ID.
+	PropTimeCol    = "time_col"    // PlayerLogin only. 0-based index of dtEventTime, rewritten for the logout line.
+	PropTimekeyCol = "timekey_col" // PlayerLogin only. 0-based index of timekey, rewritten for the logout line.
+	PropPlatform   = "platform"    // PlayerLogin only, optional: ios, android or pc.
+)
+
+const (
+	tableRegister = "PlayerRegister"
+	tableLogin    = "PlayerLogin"
+	tableLogout   = "PlayerLogout"
+	tableOnline   = "onlinecnt"
+
+	// varChannel is the session variable the client sets on authentication to report its login channel.
+	varChannel = "channel"
+
+	timeLayout = "2006-01-02 15:04:05"
+
+	metricSent       = "flowlog_lines_sent"
+	metricSendErrors = "flowlog_send_errors"
+	metricRejected   = "flowlog_lines_rejected"
+	metricSuppressed = "flowlog_logins_suppressed"
+
+	pollInterval  = time.Second
+	dialTimeout   = 2 * time.Second
+	redialBackoff = 30 * time.Second
+
+	// Bursts are paced so that a mass disconnect or a shutdown does not overflow the receiver's socket buffer.
+	burstLines = 100
+	burstPause = 10 * time.Millisecond
+)
+
+var errNotConnected = errors.New("log server address is not resolved")
+
+// Options are the server facilities the module depends on.
+type Options struct {
+	Logger runtime.Logger
+	Env    map[string]string
+	// RangeSessions calls fn for every live session on this node until fn returns false.
+	RangeSessions func(fn func(userID string, vars map[string]string) bool)
+	// Count adds delta to a custom metrics counter.
+	Count func(name string, tags map[string]string, delta int64)
+}
+
+// player is someone whose login line was sent and whose logout line is still owed.
+type player struct {
+	cols        []string
+	timeCol     int
+	timekeyCol  int
+	platform    string
+	absentSince time.Time // Zero while the player has a live session.
+}
+
+type Module struct {
+	logger        runtime.Logger
+	config        *config
+	rangeSessions func(fn func(userID string, vars map[string]string) bool)
+	count         func(name string, tags map[string]string, delta int64)
+	now           func() time.Time
+
+	// write sends one datagram. Replaced in tests.
+	write func(payload []byte) error
+
+	mu      sync.Mutex
+	players map[string]*player // By user ID.
+	closed  bool               // Set on shutdown: nothing will observe later logins, so their logout is sent right away.
+
+	nextOnline time.Time // Only used by the loop.
+
+	connMu   sync.Mutex
+	conn     net.Conn
+	nextDial time.Time
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+}
+
+// New validates the configuration and starts the module. It returns nil without an error if no address is configured.
+func New(opts Options) (*Module, error) {
+	c, err := parseConfig(opts.Env)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil {
+		opts.Logger.Info("flowlog disabled: %s is empty", EnvUDPAddr)
+		return nil, nil
+	}
+	m := newModule(c, opts)
+	m.write = m.writeUDP
+	// A log server that cannot be resolved must not keep the game server from starting; the loop keeps retrying.
+	m.dial()
+	go m.loop()
+	opts.Logger.Info("flowlog enabled: udp %s, online interval %s, reconnect window %s, timezone %s", c.addr, c.onlineInterval, c.reconnectWindow, c.location)
+	return m, nil
+}
+
+func newModule(c *config, opts Options) *Module {
+	m := &Module{
+		logger:        opts.Logger,
+		config:        c,
+		rangeSessions: opts.RangeSessions,
+		count:         opts.Count,
+		now:           time.Now,
+		players:       make(map[string]*player),
+		stopCh:        make(chan struct{}),
+		doneCh:        make(chan struct{}),
+	}
+	m.nextOnline = nextBoundary(m.now(), c.onlineInterval)
+	return m
+}
+
+// OnEvent handles custom events. Register it as a Go runtime event function.
+func (m *Module) OnEvent(_ context.Context, _ runtime.Logger, evt *api.Event) {
+	// Clients can submit events of any name through the public API; those are marked external and must not be able to
+	// forge lines.
+	if evt.GetName() != EventName || evt.GetExternal() {
+		return
+	}
+
+	props := evt.GetProperties()
+	line := sanitizeLine(props[PropLine])
+	cols := strings.Split(line, "|")
+	table := cols[0]
+	if table == "" {
+		m.reject(table, "empty_table", "line has no table name")
+		return
+	}
+	if raw := props[PropCols]; raw != "" {
+		if want, err := strconv.Atoi(raw); err != nil || want != len(cols) {
+			// Usually an unescaped separator inside a field. Sending it would shift every later column.
+			m.reject(table, "column_count", "line has "+strconv.Itoa(len(cols))+" columns, expected "+raw)
+			return
+		}
+	}
+
+	if table != tableLogin {
+		m.send(table, line)
+		return
+	}
+	m.onLogin(line, cols, props)
+}
+
+func (m *Module) onLogin(line string, cols []string, props map[string]string) {
+	userID := props[PropUserID]
+	timeCol, timeErr := strconv.Atoi(props[PropTimeCol])
+	timekeyCol, timekeyErr := strconv.Atoi(props[PropTimekeyCol])
+	if userID == "" || timeErr != nil || timekeyErr != nil || timeCol < 1 || timeCol >= len(cols) || timekeyCol < 1 || timekeyCol >= len(cols) {
+		// The login itself is valid data, but no logout can be derived from it.
+		m.count(metricRejected, map[string]string{"table": tableLogout, "reason": "bad_login_props"}, 1)
+		m.logger.Warn("flowlog: login line without a usable %s, %s or %s, its logout will be missing", PropUserID, PropTimeCol, PropTimekeyCol)
+		m.send(tableLogin, line)
+		return
+	}
+
+	next := &player{cols: cols, timeCol: timeCol, timekeyCol: timekeyCol, platform: strings.ToLower(props[PropPlatform])}
+	now := m.now()
+
+	m.mu.Lock()
+	prev := m.players[userID]
+	if prev != nil && !m.expired(prev, now) {
+		// A reconnect within the window, or a second session of the same player: one login and one logout in total.
+		m.players[userID] = next
+		m.mu.Unlock()
+		m.count(metricSuppressed, nil, 1)
+		return
+	}
+	closed := m.closed
+	if closed {
+		delete(m.players, userID)
+	} else {
+		m.players[userID] = next
+	}
+	m.mu.Unlock()
+
+	if prev != nil {
+		m.send(tableLogout, m.logoutLine(prev, prev.absentSince))
+	}
+	m.send(tableLogin, line)
+	if closed {
+		m.send(tableLogout, m.logoutLine(next, now))
+	}
+}
+
+func (m *Module) expired(p *player, now time.Time) bool {
+	return !p.absentSince.IsZero() && now.Sub(p.absentSince) >= m.config.reconnectWindow
+}
+
+func (m *Module) logoutLine(p *player, at time.Time) string {
+	cols := append([]string(nil), p.cols...)
+	cols[0] = tableLogout
+	cols[p.timeCol] = at.In(m.config.location).Format(timeLayout)
+	cols[p.timekeyCol] = strconv.FormatInt(at.Unix(), 10)
+	return strings.Join(cols, "|")
+}
+
+func (m *Module) loop() {
+	defer close(m.doneCh)
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			m.safeTick()
+		}
+	}
+}
+
+// safeTick keeps a bug in this module from taking the game server down.
+func (m *Module) safeTick() {
+	defer func() {
+		if r := recover(); r != nil {
+			m.logger.Error("flowlog: recovered from panic: %v", r)
+		}
+	}()
+	m.dial()
+	m.tick(m.now())
+}
+
+// tick compares the players owed a logout with the live sessions, and sends the online count when it is due.
+func (m *Module) tick(now time.Time) {
+	online := m.onlinePlayers()
+
+	var logouts []string
+	platforms := make(map[string]string, len(online))
+	m.mu.Lock()
+	for userID, p := range m.players {
+		if _, ok := online[userID]; ok {
+			p.absentSince = time.Time{}
+			platforms[userID] = p.platform
+			continue
+		}
+		if p.absentSince.IsZero() {
+			p.absentSince = now
+		}
+		if m.expired(p, now) {
+			logouts = append(logouts, m.logoutLine(p, p.absentSince))
+			delete(m.players, userID)
+		}
+	}
+	m.mu.Unlock()
+
+	m.sendPaced(tableLogout, logouts, nil)
+
+	if !now.Before(m.nextOnline) {
+		m.sendPaced(tableOnline, m.onlineLines(online, platforms, now), nil)
+		m.nextOnline = nextBoundary(now, m.config.onlineInterval)
+	}
+}
+
+// onlinePlayers returns the login channel of every player with a live session on this node.
+func (m *Module) onlinePlayers() map[string]string {
+	online := make(map[string]string)
+	m.rangeSessions(func(userID string, vars map[string]string) bool {
+		channel := sanitizeField(vars[varChannel])
+		if seen, ok := online[userID]; !ok || seen == "" || (channel != "" && channel < seen) {
+			online[userID] = channel
+		}
+		return true
+	})
+	return online
+}
+
+// onlineLines builds one line per login channel, or a single zero line so that a silent node can be told apart from an
+// empty one. Columns:
+//
+//	onlinecnt|dtEventTime|login_channel|timekey|country|countryID|zoneareaid|ios|android|pc|all|onlinecnt|registernum
+//
+// country and countryID need an IP database and are empty, as is registernum.
+func (m *Module) onlineLines(online, platforms map[string]string, now time.Time) []string {
+	type counts struct{ ios, android, pc, all int }
+	byChannel := make(map[string]*counts)
+	for userID, channel := range online {
+		c := byChannel[channel]
+		if c == nil {
+			c = &counts{}
+			byChannel[channel] = c
+		}
+		c.all++
+		switch platforms[userID] {
+		case "ios":
+			c.ios++
+		case "android":
+			c.android++
+		case "pc":
+			c.pc++
+		}
+	}
+	if len(byChannel) == 0 {
+		byChannel[""] = &counts{}
+	}
+	channels := make([]string, 0, len(byChannel))
+	for channel := range byChannel {
+		channels = append(channels, channel)
+	}
+	sort.Strings(channels)
+
+	lines := make([]string, 0, len(channels))
+	for _, channel := range channels {
+		c := byChannel[channel]
+		lines = append(lines, strings.Join([]string{
+			tableOnline, now.In(m.config.location).Format(timeLayout), channel, strconv.FormatInt(now.Unix(), 10),
+			"", "", m.config.zoneAreaID,
+			strconv.Itoa(c.ios), strconv.Itoa(c.android), strconv.Itoa(c.pc), strconv.Itoa(c.all), strconv.Itoa(c.all), "",
+		}, "|"))
+	}
+	return lines
+}
+
+// ShutdownTimeout is the longest Shutdown should be allowed to take.
+func (m *Module) ShutdownTimeout() time.Duration {
+	return m.config.shutdownTimeout
+}
+
+// Shutdown sends the logout line of every player still known to this node. The server does not close client sessions
+// before it exits, so this covers players who are online as well as those inside their reconnect window.
+func (m *Module) Shutdown(ctx context.Context) {
+	m.stopOnce.Do(func() { close(m.stopCh) })
+	select {
+	case <-m.doneCh:
+	case <-ctx.Done():
+	}
+
+	now := m.now()
+	m.mu.Lock()
+	m.closed = true
+	lines := make([]string, 0, len(m.players))
+	for _, p := range m.players {
+		at := p.absentSince
+		if at.IsZero() {
+			at = now
+		}
+		lines = append(lines, m.logoutLine(p, at))
+	}
+	m.players = make(map[string]*player)
+	m.mu.Unlock()
+
+	if handled := m.sendPaced(tableLogout, lines, ctx.Done()); handled < len(lines) {
+		m.logger.Warn("flowlog shutdown timed out: %d of %d logout lines were not sent", len(lines)-handled, len(lines))
+		return
+	}
+	m.logger.Info("flowlog shutdown: flushed %d logout lines", len(lines))
+}
+
+// sendPaced returns how many lines were handled before cancel fired.
+func (m *Module) sendPaced(table string, lines []string, cancel <-chan struct{}) int {
+	for i, line := range lines {
+		if i > 0 && i%burstLines == 0 {
+			select {
+			case <-cancel:
+				return i
+			case <-time.After(burstPause):
+			}
+		}
+		m.send(table, line)
+	}
+	return len(lines)
+}
+
+func (m *Module) send(table, line string) {
+	tags := map[string]string{"table": metricTable(table)}
+	if err := m.write([]byte(line)); err != nil {
+		m.count(metricSendErrors, tags, 1)
+		m.logger.Warn("flowlog: failed to send a %s line: %v", metricTable(table), err)
+		return
+	}
+	m.count(metricSent, tags, 1)
+}
+
+func (m *Module) reject(table, reason, detail string) {
+	m.count(metricRejected, map[string]string{"table": metricTable(table), "reason": reason}, 1)
+	m.logger.Warn("flowlog: rejected a %s line: %s", metricTable(table), detail)
+}
+
+// metricTable bounds the number of distinct metric labels.
+func metricTable(table string) string {
+	switch table {
+	case tableRegister, tableLogin, tableLogout, tableOnline:
+		return table
+	}
+	return "other"
+}
+
+func (m *Module) dial() {
+	m.connMu.Lock()
+	needed := m.conn == nil && !m.now().Before(m.nextDial)
+	if needed {
+		m.nextDial = m.now().Add(redialBackoff)
+	}
+	m.connMu.Unlock()
+	if !needed {
+		return
+	}
+	conn, err := net.DialTimeout("udp", m.config.addr, dialTimeout)
+	if err != nil {
+		m.logger.Warn("flowlog: cannot resolve log server %s, retrying in %s: %v", m.config.addr, redialBackoff, err)
+		return
+	}
+	m.connMu.Lock()
+	m.conn = conn
+	m.connMu.Unlock()
+}
+
+func (m *Module) writeUDP(payload []byte) error {
+	m.connMu.Lock()
+	conn := m.conn
+	m.connMu.Unlock()
+	if conn == nil {
+		return errNotConnected
+	}
+	_, err := conn.Write(payload)
+	return err
+}
+
+// nextBoundary aligns online counts to the wall clock, so lines from different nodes carry the same time.
+func nextBoundary(now time.Time, interval time.Duration) time.Time {
+	return now.Truncate(interval).Add(interval)
+}
+
+var lineReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\x00", " ")
+
+func sanitizeLine(s string) string {
+	return lineReplacer.Replace(s)
+}
+
+func sanitizeField(s string) string {
+	return strings.ReplaceAll(sanitizeLine(s), "|", " ")
+}

@@ -28,6 +28,7 @@ import (
 	"github.com/doublemo/nakama-common/api"
 	"github.com/doublemo/nakama-common/rtapi"
 	"github.com/doublemo/nakama-common/runtime"
+	"github.com/doublemo/nakama-plus/v3/flowlog"
 	"github.com/doublemo/nakama-plus/v3/social"
 	"github.com/gofrs/uuid/v5"
 	"go.uber.org/atomic"
@@ -3798,6 +3799,27 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
 
 	startupLogger.Info("Initialising Go runtime provider", zap.String("path", rootPath))
 
+	// Built into the binary rather than loaded as a plugin, so it can never mismatch the server build.
+	flowlogModule, err := flowlog.New(flowlog.Options{
+		Logger: runtimeLogger,
+		Env:    env,
+		RangeSessions: func(fn func(userID string, vars map[string]string) bool) {
+			sessionRegistry.Range(func(session Session) bool {
+				return fn(session.UserID().String(), session.Vars())
+			})
+		},
+		Count: metrics.CustomCounter,
+	})
+	if err != nil {
+		startupLogger.Fatal("Invalid flowlog configuration", zap.Error(err))
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+	if flowlogModule != nil {
+		if err := initializer.RegisterEvent(flowlogModule.OnEvent); err != nil {
+			return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+		}
+	}
+
 	modulePaths := make([]string, 0)
 	for _, path := range paths {
 		// Skip everything except shared object files.
@@ -3823,6 +3845,17 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
 	startupLogger.Info("Go runtime modules loaded")
 
 	events := &RuntimeEventFunctions{}
+	if flowlogModule != nil {
+		events.flushFunction = func() {
+			ctx, cancelFn := context.WithTimeout(context.Background(), flowlogModule.ShutdownTimeout())
+			defer cancelFn()
+			// Lines already handed over by runtime code may still be queued. Leave half of the time for the logouts.
+			drainCtx, drainCancelFn := context.WithTimeout(ctx, flowlogModule.ShutdownTimeout()/2)
+			defer drainCancelFn()
+			eventQueue.Drain(drainCtx)
+			flowlogModule.Shutdown(ctx)
+		}
+	}
 	if len(initializer.eventFunctions) > 0 {
 		events.eventFunction = func(ctx context.Context, evt *api.Event) {
 			eventQueue.Queue(func() {

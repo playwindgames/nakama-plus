@@ -351,6 +351,7 @@ type RuntimeEventFunctions struct {
 	sessionEndFunction   RuntimeEventSessionEndFunction
 	eventFunction        RuntimeEventCustomFunction
 	eventPeerFunction    RuntimeEventPeerFunction
+	flushFunction        func()
 }
 
 type moduleInfo struct {
@@ -3690,6 +3691,13 @@ func (r *Runtime) EventSessionStart() RuntimeEventSessionStartFunction {
 
 func (r *Runtime) EventSessionEnd() RuntimeEventSessionEndFunction {
 	return r.eventFunctions.sessionEndFunction
+}
+
+// FlushEvents gives built-in event consumers a bounded amount of time to finish before the server exits.
+func (r *Runtime) FlushEvents() {
+	if fn := r.eventFunctions.flushFunction; fn != nil {
+		fn()
+	}
 }
 
 func (r *Runtime) EventPeer() RuntimeEventPeerFunction {
