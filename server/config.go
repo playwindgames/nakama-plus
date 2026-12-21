@@ -340,6 +340,13 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "console.signing_key"))
 		configWarnings["console.signing_key"] = "Insecure default parameter value, change this for production!"
 	}
+	if c.GetSocket().IgnoreForwardedFor {
+		logger.Info("Client IP is taken from the connection source, X-Forwarded-For is ignored", zap.Bool("socket.ignore_forwarded_for", true))
+		if c.GetSocket().ProxyCount != 1 {
+			logger.Warn("WARNING: socket.proxy_count has no effect when socket.ignore_forwarded_for is true", zap.Int("socket.proxy_count", c.GetSocket().ProxyCount))
+			configWarnings["socket.proxy_count"] = "Has no effect when socket.ignore_forwarded_for is true"
+		}
+	}
 	if c.GetSocket().ServerKey == "defaultkey" {
 		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "socket.server_key"))
 		configWarnings["socket.server_key"] = "Insecure default parameter value, change this for production!"
@@ -845,6 +852,7 @@ type SocketConfig struct {
 	SSLPrivateKey        string            `yaml:"ssl_private_key" json:"ssl_private_key" usage:"Path to private key file if you want the server to use SSL directly. Must also supply ssl_certificate. NOT recommended for production use."`
 	ResponseHeaders      []string          `yaml:"response_headers" json:"response_headers" usage:"Additional headers to send to clients with every response. Values here are only used if the response would not otherwise contain a value for the specified headers."`
 	ProxyCount           int               `yaml:"proxy_count" json:"proxy_count" usage:"Number of proxies (such as load balancers) configured in front of the server. Default 1."`
+	IgnoreForwardedFor   bool              `yaml:"ignore_forwarded_for" json:"ignore_forwarded_for" usage:"Take the client IP from the connection source only and ignore X-Forwarded-For, so clients cannot set their own IP. Only enable behind a layer 4 load balancer that keeps the client source address; behind a layer 7 proxy every client would get the proxy's IP. proxy_count is ignored when enabled. Default false."`
 	Headers              map[string]string `yaml:"-" json:"-"` // Created by parsing ResponseHeaders above, not set from input args directly.
 	CertPEMBlock         []byte            `yaml:"-" json:"-"` // Created by fully reading the file contents of SSLCertificate, not set from input args directly.
 	KeyPEMBlock          []byte            `yaml:"-" json:"-"` // Created by fully reading the file contents of SSLPrivateKey, not set from input args directly.
@@ -925,6 +933,7 @@ func NewSocketConfig() *SocketConfig {
 		SSLCertificate:       "",
 		SSLPrivateKey:        "",
 		ProxyCount:           1,
+		IgnoreForwardedFor:   false,
 	}
 }
 
