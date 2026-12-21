@@ -9,6 +9,10 @@ import (
 
 	grpcgw "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 )
@@ -73,13 +77,23 @@ func grpcContext(peerAddr string, md metadata.MD) context.Context {
 // grpc-gateway: metadata produced by the vendored gateway itself (AnnotateContext), arriving from the loopback peer the
 // gateway dials (api.go: 127.0.0.1:<port-1>).
 func gatewayContext(t *testing.T, r *http.Request) context.Context {
+	return gatewayContextFrom(t, r, "127.0.0.1:41234")
+}
+
+// gatewayMetadata is what the vendored gateway sends to the gRPC server for this HTTP request.
+func gatewayMetadata(t *testing.T, r *http.Request) metadata.MD {
 	t.Helper()
 	ctx, err := grpcgw.AnnotateContext(context.Background(), grpcgw.NewServeMux(), r, "/nakama.api.Nakama/AuthenticateDevice")
 	if err != nil {
 		t.Fatal(err)
 	}
 	md, _ := metadata.FromOutgoingContext(ctx)
-	return grpcContext("127.0.0.1:41234", md)
+	return md
+}
+
+func gatewayContextFrom(t *testing.T, r *http.Request, gatewayPeer string) context.Context {
+	t.Helper()
+	return grpcContext(gatewayPeer, gatewayMetadata(t, r))
 }
 
 func TestExtractClientAddressFromContext(t *testing.T) {
@@ -137,5 +151,113 @@ func TestExtractClientAddressFromContext(t *testing.T) {
 func TestIgnoreForwardedForDefaultOff(t *testing.T) {
 	if NewConfig(zap.NewNop()).GetSocket().IgnoreForwardedFor {
 		t.Fatal("socket.ignore_forwarded_for must default to false")
+	}
+}
+
+// With socket.address set to an IP the gateway dials that address, so its calls arrive from it instead of loopback.
+func TestExtractClientAddressFromContextSocketAddress(t *testing.T) {
+	withAddress := func(address string) Config {
+		c := clientAddressTestConfig(true)
+		c.GetSocket().Address = address
+		return c
+	}
+	spoofed := func() *http.Request { return httpRequestFrom("203.0.113.7:51000", "1.2.3.4") }
+	cases := []struct {
+		name   string
+		config Config
+		ctx    func(t *testing.T) context.Context
+		wantIP string
+	}{
+		{"address 10.0.0.5, gateway call from 10.0.0.5: real RemoteAddr, not the node IP", withAddress("10.0.0.5"), func(t *testing.T) context.Context {
+			return gatewayContextFrom(t, spoofed(), "10.0.0.5:41234")
+		}, "203.0.113.7"},
+		{"address 10.0.0.5, gRPC direct from another host with metadata: peer", withAddress("10.0.0.5"), func(*testing.T) context.Context {
+			return grpcContext("10.0.0.9:51000", metadata.Pairs("x-forwarded-for", "1.2.3.4"))
+		}, "10.0.0.9"},
+		{"address 0.0.0.0 (gateway dials loopback): other peers are not the gateway", withAddress("0.0.0.0"), func(*testing.T) context.Context {
+			return grpcContext("10.0.0.5:51000", metadata.Pairs("x-forwarded-for", "1.2.3.4"))
+		}, "10.0.0.5"},
+		{"address 2001:db8::5, gateway call from it", withAddress("2001:db8::5"), func(t *testing.T) context.Context {
+			return gatewayContextFrom(t, spoofed(), "[2001:db8::5]:41234")
+		}, "203.0.113.7"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ip, _ := extractClientAddressFromContext(zap.NewNop(), tc.config, tc.ctx(t))
+			if ip != tc.wantIP {
+				t.Fatalf("got %q, want %q", ip, tc.wantIP)
+			}
+		})
+	}
+}
+
+func TestIgnoreForwardedForWarnsOnHostNameAddress(t *testing.T) {
+	for _, tc := range []struct {
+		address string
+		warn    bool
+	}{{"", false}, {"10.0.0.5", false}, {"game-node-1.internal", true}} {
+		core, logs := observer.New(zap.WarnLevel)
+		c := clientAddressTestConfig(true)
+		c.GetSocket().Address = tc.address
+		warnings := ValidateConfig(zap.New(core), c)
+		_, inMap := warnings["socket.address"]
+		logged := logs.FilterField(zap.String("socket.address", tc.address)).Len() > 0
+		if inMap != tc.warn || logged != tc.warn {
+			t.Fatalf("address %q: warning in map %v, logged %v, want %v", tc.address, inMap, logged, tc.warn)
+		}
+	}
+}
+
+type clientAddressHealthServer struct {
+	healthpb.UnimplementedHealthServer
+}
+
+func (clientAddressHealthServer) Check(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+	return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
+}
+
+// Over a real gRPC connection (HTTP/2 framing, grpc-go metadata handling) the gateway's own x-forwarded-for value still
+// arrives last, after the client's header and a Grpc-Metadata- injection. Guards against a grpc-go upgrade reordering
+// multi-valued metadata.
+func TestExtractClientAddressOverRealGrpcTransport(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgOn, cfgOff := clientAddressTestConfig(true), clientAddressTestConfig(false)
+	type result struct{ on, off string }
+	results := make(chan result, 1)
+	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		on, _ := extractClientAddressFromContext(zap.NewNop(), cfgOn, ctx)
+		off, _ := extractClientAddressFromContext(zap.NewNop(), cfgOff, ctx)
+		results <- result{on, off}
+		return handler(ctx, req)
+	}))
+	healthpb.RegisterHealthServer(server, clientAddressHealthServer{})
+	go func() { _ = server.Serve(lis) }()
+	defer server.Stop()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	r := httpRequestFrom("203.0.113.7:51000", "1.2.3.4", "8.8.8.8, 7.7.7.7")
+	r.Header.Set("Grpc-Metadata-X-Forwarded-For", "9.9.9.9")
+	md := gatewayMetadata(t, r)
+	for i := 0; i < 20; i++ {
+		ctx := metadata.NewOutgoingContext(context.Background(), md)
+		if _, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		got := <-results
+		if got.on != "203.0.113.7" {
+			t.Fatalf("on: got %q, want the real RemoteAddr 203.0.113.7", got.on)
+		}
+		if got.off != "9.9.9.9" {
+			// Documents the current behaviour with the switch off: the first value (here an injected one) is trusted.
+			t.Fatalf("off: got %q, want 9.9.9.9 (unchanged behaviour)", got.off)
+		}
 	}
 }
