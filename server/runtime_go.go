@@ -29,6 +29,7 @@ import (
 	"github.com/doublemo/nakama-common/rtapi"
 	"github.com/doublemo/nakama-common/runtime"
 	"github.com/doublemo/nakama-plus/v3/flowlog"
+	"github.com/doublemo/nakama-plus/v3/shushu"
 	"github.com/doublemo/nakama-plus/v3/social"
 	"github.com/gofrs/uuid/v5"
 	"go.uber.org/atomic"
@@ -3720,6 +3721,21 @@ func (ri *RuntimeGoInitializer) RegisterMatch(name string, fn func(ctx context.C
 	return nil
 }
 
+func newShushuModule(logger runtime.Logger, config Config, env map[string]string, node string, metrics Metrics) (*shushu.Module, error) {
+	dbConfig, err := DbConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	return shushu.New(shushu.Options{
+		Logger: logger,
+		Env:    env,
+		Node:   node,
+		DB:     *dbConfig,
+		Count:  metrics.CustomCounter,
+		Gauge:  metrics.CustomGauge,
+	})
+}
+
 func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger, db *sql.DB, protojsonMarshaler *protojson.MarshalOptions, config Config, version string, socialClient *social.Client, leaderboardCache LeaderboardCache, leaderboardRankCache LeaderboardRankCache, leaderboardScheduler LeaderboardScheduler, sessionRegistry SessionRegistry, sessionCache SessionCache, statusRegistry StatusRegistry, matchRegistry MatchRegistry, partyRegistry PartyRegistry, tracker Tracker, metrics Metrics, streamManager StreamManager, router MessageRouter, storageIndex StorageIndex, satoriClient runtime.Satori, rootPath string, paths []string, eventQueue *RuntimeEventQueue, matchProvider *MatchProvider, fmCallbackHandler runtime.FmCallbackHandler) ([]string, map[string]RuntimeRpcFunction, map[string]RuntimeBeforeRtFunction, map[string]RuntimeAfterRtFunction, *RuntimeBeforeReqFunctions, *RuntimeAfterReqFunctions, RuntimeMatchmakerMatchedFunction, RuntimeMatchmakerOverrideFunction, RuntimeMatchmakerProcessorFunction, RuntimeTournamentEndFunction, RuntimeTournamentResetFunction, RuntimeLeaderboardResetFunction, RuntimeShutdownFunction, RuntimePurchaseNotificationAppleFunction, RuntimeSubscriptionNotificationAppleFunction, RuntimePurchaseNotificationGoogleFunction, RuntimeSubscriptionNotificationGoogleFunction, map[string]RuntimeStorageIndexFilterFunction, runtime.FleetManager, []*RuntimeHttpHandler, []*RuntimeHttpHandler, *RuntimeEventFunctions, func() []string, error) {
 	runtimeLogger := NewRuntimeGoLogger(logger)
 	node := config.GetName()
@@ -3826,6 +3842,13 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
 		}
 	}
 
+	// Must run before the JavaScript runtime starts: that reads whether this module is ready from the same environment.
+	shushuModule, err := newShushuModule(runtimeLogger, config, env, node, metrics)
+	if err != nil {
+		startupLogger.Fatal("Invalid shushu configuration", zap.Error(err))
+		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
+	}
+
 	modulePaths := make([]string, 0)
 	for _, path := range paths {
 		// Skip everything except shared object files.
@@ -3860,6 +3883,15 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
 			defer drainCancelFn()
 			eventQueue.Drain(drainCtx)
 			flowlogModule.Shutdown(ctx)
+		}
+	}
+	if shushuModule != nil {
+		flush := events.flushFunction
+		events.flushFunction = func() {
+			if flush != nil {
+				flush()
+			}
+			shushuModule.Shutdown()
 		}
 	}
 	if len(initializer.eventFunctions) > 0 {
