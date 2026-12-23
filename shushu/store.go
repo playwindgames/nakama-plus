@@ -1,0 +1,244 @@
+package shushu
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+)
+
+// Everything is kept in the server's storage table and owned by the system user, so it is not deleted with an account.
+// The collection names are shared with src/shushu/online-session.ts in nkmta-backend.
+const (
+	systemUserID = "00000000-0000-0000-0000-000000000000"
+
+	// One row per player who is online, keyed by user ID. Written by the runtime code.
+	sessionCollection = "OnlineSession"
+	// Events waiting to be sent. Must sort after sessionCollection: the server writes a batch in collection order, and
+	// this module changes the session row first. In any other order the two can deadlock and hold up a login.
+	outboxCollection = "OnlineSessionOutbox"
+	// Events the receiver refuses, kept for inspection.
+	rejectedCollection = "OnlineSessionRejected"
+	// A single row naming the node that sweeps and sends.
+	leaseCollection = "OnlineSessionLease"
+	leaseKey        = "leader"
+
+	leaseDuration = 30 * time.Second
+
+	lockTimeout      = time.Second
+	statementTimeout = 3 * time.Second
+)
+
+const dbNowMs = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
+
+type store struct {
+	db    *sql.DB
+	owner string
+}
+
+// openDB returns a small pool of its own. A login waits for whoever holds the row of its session, so no statement of
+// this module may wait or run for long, and it must not use up the connections of the game.
+func openDB(cc pgx.ConnConfig) *sql.DB {
+	c := cc.Copy()
+	c.RuntimeParams["lock_timeout"] = strconv.FormatInt(lockTimeout.Milliseconds(), 10)
+	c.RuntimeParams["statement_timeout"] = strconv.FormatInt(statementTimeout.Milliseconds(), 10)
+	c.RuntimeParams["application_name"] = "nakama-shushu"
+	db := stdlib.OpenDB(*c)
+	db.SetMaxOpenConns(3)
+	db.SetMaxIdleConns(2)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	return db
+}
+
+func withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, statementTimeout+time.Second)
+}
+
+func (s *store) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	ctx, cancelFn := withTimeout(ctx)
+	defer cancelFn()
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// acquireLease takes or extends the lease. Time is the database's, so nodes with different clocks agree on it.
+// gapFrom is when reporting last stopped for longer than reportingGap, 0 if it never did.
+func (s *store) acquireLease(ctx context.Context) (held bool, gapFrom int64, err error) {
+	ctx, cancelFn := withTimeout(ctx)
+	defer cancelFn()
+	err = s.db.QueryRowContext(ctx, `
+INSERT INTO storage AS l (collection, key, user_id, value, version, read, write)
+VALUES ($1, $2, $3, jsonb_build_object('owner', $4::text, 'until', `+dbNowMs+` + $5::bigint, 'aliveAt', `+dbNowMs+`, 'gapFrom', 0, 'gapTo', 0, 'lastMinute', 0), md5($4::text), 0, 0)
+ON CONFLICT (collection, key, user_id) DO UPDATE SET
+	value = l.value || jsonb_build_object('owner', $4::text, 'until', `+dbNowMs+` + $5::bigint, 'aliveAt', `+dbNowMs+`,
+		'gapFrom', CASE WHEN `+dbNowMs+` - (l.value->>'aliveAt')::bigint > $6::bigint THEN l.value->'aliveAt' ELSE l.value->'gapFrom' END,
+		'gapTo', CASE WHEN `+dbNowMs+` - (l.value->>'aliveAt')::bigint > $6::bigint THEN to_jsonb(`+dbNowMs+`) ELSE l.value->'gapTo' END),
+	update_time = now()
+WHERE l.value->>'owner' = $4::text OR (l.value->>'until')::bigint < `+dbNowMs+`
+RETURNING (value->>'gapFrom')::bigint`,
+		leaseCollection, leaseKey, systemUserID, s.owner, leaseDuration.Milliseconds(), reportingGap.Milliseconds()).Scan(&gapFrom)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, 0, nil
+	}
+	return err == nil, gapFrom, err
+}
+
+func (s *store) releaseLease(ctx context.Context) error {
+	_, err := s.exec(ctx, `UPDATE storage SET value = value || '{"until": 0}', update_time = now()
+WHERE collection = $1 AND key = $2 AND user_id = $3 AND value->>'owner' = $4`, leaseCollection, leaseKey, systemUserID, s.owner)
+	return err
+}
+
+// sessions reads all open sessions. Fields are read as text: one unreadable object must not fail the whole query.
+func (s *store) sessions(ctx context.Context) ([]session, error) {
+	ctx, cancelFn := withTimeout(ctx)
+	defer cancelFn()
+	rows, err := s.db.QueryContext(ctx, `
+SELECT o.key, o.version, o.value->>'openedAt', c.user_id IS NULL, l.value->>'released', l.value->>'releasedAt',
+	l.value->>'heartbeatAt', l.value->>'acquiredAt', c.value->>'activeAt'
+FROM storage o
+LEFT JOIN storage l ON l.collection = 'ServerMeta' AND l.key = 'LoginSession' AND l.user_id = o.key::uuid
+LEFT JOIN storage c ON c.collection = 'ServerMeta' AND c.key = 'CommitMeta' AND c.user_id = o.key::uuid
+WHERE o.collection = $1 AND o.user_id = $2`, sessionCollection, systemUserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []session
+	for rows.Next() {
+		var one session
+		var openedAt, released, releasedAt, heartbeatAt, acquiredAt, activeAt sql.NullString
+		if err := rows.Scan(&one.userID, &one.version, &openedAt, &one.gone, &released, &releasedAt, &heartbeatAt, &acquiredAt, &activeAt); err != nil {
+			return nil, err
+		}
+		one.openedAt, one.releasedAt, one.released = millis(openedAt), millis(releasedAt), released.String == "true"
+		one.heartbeatAt, one.acquiredAt, one.activeAt = millis(heartbeatAt), millis(acquiredAt), millis(activeAt)
+		out = append(out, one)
+	}
+	return out, rows.Err()
+}
+
+func millis(v sql.NullString) int64 {
+	f, err := strconv.ParseFloat(v.String, 64)
+	if err != nil {
+		return 0
+	}
+	return int64(f)
+}
+
+// closeSession removes a session and stores its logout in one statement, so a login never waits for this process in
+// between. It reports false if the row changed since it was read: the player came back.
+func (s *store) closeSession(ctx context.Context, one session, closedAt int64) (bool, error) {
+	n, err := s.exec(ctx, `
+WITH d AS (
+	DELETE FROM storage WHERE collection = $1 AND key = $2 AND user_id = $3 AND version = $4 RETURNING key, value
+), e AS (
+	SELECT d.value->>'sid' AS sid, d.value || jsonb_build_object('kind', 'logout', 'uid', d.key, 'closedAt', $5::bigint) AS value FROM d
+)
+INSERT INTO storage (collection, key, user_id, value, version, read, write)
+SELECT $6, e.sid, $3, e.value, md5(e.value::text), 0, 0 FROM e ON CONFLICT DO NOTHING`,
+		sessionCollection, one.userID, systemUserID, one.version, closedAt, outboxCollection)
+	return n > 0, err
+}
+
+// addOnlineCount stores the online count of a minute, at most once however many nodes try.
+func (s *store) addOnlineCount(ctx context.Context, region string, minute int64, count int) (bool, error) {
+	value, err := json.Marshal(event{Kind: kindCCU, Region: region, Minute: minute, Count: count})
+	if err != nil {
+		return false, err
+	}
+	n, err := s.exec(ctx, `
+WITH l AS (
+	UPDATE storage SET value = value || jsonb_build_object('lastMinute', $5::bigint), update_time = now()
+	WHERE collection = $1 AND key = $2 AND user_id = $3 AND value->>'owner' = $4 AND (value->>'lastMinute')::bigint < $5::bigint
+	RETURNING 1
+)
+INSERT INTO storage (collection, key, user_id, value, version, read, write)
+SELECT $6, $7, $3, $8::jsonb, md5($8::text), 0, 0 FROM l ON CONFLICT DO NOTHING`,
+		leaseCollection, leaseKey, systemUserID, s.owner, minute, outboxCollection, "ccu-"+strconv.FormatInt(minute, 10), string(value))
+	return n > 0, err
+}
+
+type pending struct {
+	key     string
+	version string
+	value   []byte
+}
+
+func (s *store) pending(ctx context.Context, limit int) ([]pending, error) {
+	ctx, cancelFn := withTimeout(ctx)
+	defer cancelFn()
+	rows, err := s.db.QueryContext(ctx, `SELECT key, version, value FROM storage WHERE collection = $1 AND user_id = $2
+ORDER BY create_time, key LIMIT $3`, outboxCollection, systemUserID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.key, &p.version, &p.value); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *store) deletePending(ctx context.Context, keys []string) error {
+	_, err := s.exec(ctx, "DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key = ANY($3::text[])",
+		outboxCollection, systemUserID, keys)
+	return err
+}
+
+func (s *store) putAside(ctx context.Context, key string) error {
+	_, err := s.exec(ctx, `
+WITH d AS (DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key = $3 RETURNING value, version)
+INSERT INTO storage (collection, key, user_id, value, version, read, write)
+SELECT $4, $3, $2, d.value, d.version, 0, 0 FROM d ON CONFLICT DO NOTHING`,
+		outboxCollection, systemUserID, key, rejectedCollection)
+	return err
+}
+
+func (s *store) dropOldOnlineCounts(ctx context.Context, age time.Duration) (int64, error) {
+	return s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND value->>'kind' = $3
+AND create_time < now() - $4::bigint * interval '1 millisecond'`, outboxCollection, systemUserID, kindCCU, age.Milliseconds())
+}
+
+// discard deletes sessions and events from before gapFrom, if the gap lasted longer than minGap. The gap ended when the
+// lease was taken again, which is recorded as gapTo.
+func (s *store) discard(ctx context.Context, gapFrom int64, minGap time.Duration) (sessions, events int64, err error) {
+	ctx, cancelFn := withTimeout(ctx)
+	defer cancelFn()
+	err = s.db.QueryRowContext(ctx, `
+WITH g AS (
+	SELECT 1 FROM storage WHERE collection = $1 AND key = $2 AND user_id = $3
+	AND (value->>'gapFrom')::bigint = $4::bigint AND (value->>'gapTo')::bigint - $4::bigint > $5::bigint
+), a AS (
+	DELETE FROM storage WHERE collection = $6 AND user_id = $3 AND EXISTS (SELECT 1 FROM g)
+	AND create_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
+), b AS (
+	DELETE FROM storage WHERE collection = $7 AND user_id = $3 AND EXISTS (SELECT 1 FROM g)
+	AND create_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
+)
+SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b)`,
+		leaseCollection, leaseKey, systemUserID, gapFrom, minGap.Milliseconds(), sessionCollection, outboxCollection).Scan(&sessions, &events)
+	return sessions, events, err
+}
+
+func (s *store) backlog(ctx context.Context) (count int64, oldest time.Duration, err error) {
+	ctx, cancelFn := withTimeout(ctx)
+	defer cancelFn()
+	var seconds float64
+	err = s.db.QueryRowContext(ctx, `SELECT count(*), coalesce(extract(epoch FROM now() - min(create_time)), 0)::float8
+FROM storage WHERE collection = $1 AND user_id = $2`, outboxCollection, systemUserID).Scan(&count, &seconds)
+	return count, time.Duration(seconds * float64(time.Second)), err
+}
