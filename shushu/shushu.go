@@ -53,7 +53,7 @@ const (
 
 	backlogWarnAge  = 10 * time.Minute
 	warnInterval    = 5 * time.Minute
-	shutdownTimeout = 3 * time.Second
+	shutdownTimeout = time.Second // For stopping, and again for the lease. The exit margin of deployments has no room for more.
 
 	metricLeader     = "shushu_leader"
 	metricPending    = "shushu_pending_events"
