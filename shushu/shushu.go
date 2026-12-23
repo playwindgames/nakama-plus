@@ -41,6 +41,10 @@ const (
 	// The receiver recognises repeated events for a few hours only, and an old count is of no use to anybody.
 	countMaxAge = time.Hour
 
+	// No maintenance takes this long, so reporting was switched off. What is left from before is discarded instead of
+	// being reported days or weeks late. After a shorter break everything is still reported.
+	discardGap = 24 * time.Hour
+
 	sendInterval = time.Second
 	sendTimeout  = 5 * time.Second
 	sendBatch    = 50
@@ -88,9 +92,10 @@ type Module struct {
 	leaderUntil atomic.Pointer[time.Time]
 
 	// Only used by the sweep loop.
-	gapFrom   int64
-	lastCount time.Time
-	nextWarn  time.Time
+	gapFrom      int64
+	discardedGap int64
+	lastCount    time.Time
+	nextWarn     time.Time
 
 	// Only used by the send loop.
 	nextSend time.Time
@@ -113,6 +118,9 @@ func New(opts Options) (*Module, error) {
 		return nil, nil
 	}
 	m := newModule(c, opts)
+	// Deal with rows from an earlier time first. The runtime code would otherwise continue sessions that nobody kept up
+	// to date while reporting was off.
+	m.safely(func() { m.takeOver() })
 	opts.Env[EnvReady] = c.ready()
 	m.wg.Add(2)
 	go m.sweepLoop()
@@ -221,24 +229,33 @@ func (m *Module) releaseLease() {
 	}
 }
 
-// sweep ends sessions whose player is gone and stores the online count when a minute begins.
-func (m *Module) sweep() {
+// takeOver renews the lease and, on the node that holds it, ends the sessions of players who are gone. It returns how
+// many are online, and false if this node does not lead or could not tell.
+func (m *Module) takeOver() (online int, ok bool) {
 	m.renewLease()
 	if !m.leading() {
-		for _, name := range []string{metricLeader, metricPending, metricOldest, metricCountAge} {
-			m.gauge(name, nil, 0)
-		}
-		return
+		return 0, false
 	}
-	m.gauge(metricLeader, nil, 1)
+	if m.gapFrom > 0 && m.gapFrom != m.discardedGap {
+		// Harmless if another node already did this: only rows older than the gap are touched.
+		sessions, events, err := m.store.discard(m.ctx, m.gapFrom, discardGap)
+		if err != nil {
+			m.warn("cannot discard old rows", err)
+			return 0, false
+		}
+		if sessions+events > 0 {
+			m.logger.Warn("shushu: reporting was off for more than %s, discarded %d open sessions and %d waiting events from before", discardGap, sessions, events)
+		}
+		m.discardedGap = m.gapFrom
+	}
 
 	start, now := time.Now(), m.now()
 	sessions, err := m.store.sessions(m.ctx)
 	if err != nil {
 		m.warn("cannot read the open sessions", err)
-		return
+		return 0, false
 	}
-	online, fails, left := 0, 0, 0
+	fails, left := 0, 0
 	for _, one := range sessions {
 		closedAt, expired := m.config.decide(one, m.gapFrom, now.UnixMilli())
 		if !expired {
@@ -263,8 +280,22 @@ func (m *Module) sweep() {
 	if left > 0 {
 		m.logger.Info("shushu: %d ended sessions are left for the next pass", left)
 	}
+	return online, true
+}
 
-	if minute := now.Truncate(time.Minute); now.Sub(minute) <= countWindow {
+// sweep is one pass of the loop: end sessions, and store the online count when a minute begins.
+func (m *Module) sweep() {
+	online, ok := m.takeOver()
+	if !m.leading() {
+		for _, name := range []string{metricLeader, metricPending, metricOldest, metricCountAge} {
+			m.gauge(name, nil, 0)
+		}
+		return
+	}
+	m.gauge(metricLeader, nil, 1)
+
+	now := m.now()
+	if minute := now.Truncate(time.Minute); ok && now.Sub(minute) <= countWindow {
 		added, err := m.store.addOnlineCount(m.ctx, m.config.region, minute.UnixMilli(), online)
 		if err != nil {
 			m.warn("cannot store the online count", err)

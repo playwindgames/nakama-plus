@@ -436,25 +436,106 @@ func TestOldOnlineCountsAreDropped(t *testing.T) {
 	}
 }
 
-func TestReportingGap(t *testing.T) {
+// stopReporting makes it look as if the module last ran the given time ago.
+func (f *fixture) stopReporting(ago time.Duration) int64 {
+	f.t.Helper()
+	at := time.Now().Add(-ago).UnixMilli()
+	res, err := f.db.Exec("UPDATE storage SET value = value || jsonb_build_object('aliveAt', $1::bigint, 'until', 0) WHERE collection = $2", at, leaseCollection)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		f.t.Fatal("there is no lease")
+	}
+	if _, err = f.db.Exec("UPDATE storage SET create_time = to_timestamp($1::bigint / 1000.0) WHERE collection IN ($2, $3)", at, sessionCollection, outboxCollection); err != nil {
+		f.t.Fatal(err)
+	}
+	return at
+}
+
+func (f *fixture) closedAt(sid string) (at int64) {
+	f.t.Helper()
+	err := f.db.QueryRow("SELECT (value->>'closedAt')::bigint FROM storage WHERE collection = $1 AND key = $2", outboxCollection, sid).Scan(&at)
+	if err != nil && err != sql.ErrNoRows {
+		f.t.Fatal(err)
+	}
+	return
+}
+
+func TestReportingWasOffForHours(t *testing.T) {
 	f := newFixture(t)
+	f.clock = time.Now()
 	m, _ := f.module(nil)
 	m.sweep()
-	stopped := time.Now().Add(-24 * time.Hour).UnixMilli()
-	if _, err := f.db.Exec("UPDATE storage SET value = value || jsonb_build_object('aliveAt', $1::bigint, 'until', 0) WHERE collection = $2", stopped, leaseCollection); err != nil {
-		t.Fatal(err)
-	}
-	f.clock = time.Now()
+	stopped := f.stopReporting(5 * time.Hour)
+	// Kept playing while reporting was off. The session row was not maintained.
 	userID, sid := f.online(time.Second)
 	f.put(sessionCollection, userID, systemUserID, map[string]any{"sid": sid, "openedAt": stopped - 60_000})
 	other, _ := f.module(nil)
+	other.takeOver()
+	if got := f.closedAt(sid); got != stopped+60_000 {
+		t.Fatalf("closed %d ms after reporting stopped", got-stopped)
+	}
+}
+
+// A maintenance of a few hours: everybody was gone before it, and their logouts are still wanted.
+func TestOutageOfHoursStillReportsLogouts(t *testing.T) {
+	f := newFixture(t)
+	f.clock = time.Now()
+	m, _ := f.module(nil)
+	m.sweep()
+	f.stopReporting(5 * time.Hour)
+	_, sid := f.online(5*time.Hour + time.Minute)
+	other, _ := f.module(nil)
+	other.takeOver()
+	if got, want := f.closedAt(sid), f.clock.Add(-5*time.Hour).UnixMilli(); got != want {
+		t.Fatalf("closed %d ms off", got-want)
+	}
+}
+
+// Off for days: nothing from before may be reported any more, neither open sessions nor events that were waiting.
+func TestReportingWasOffForDays(t *testing.T) {
+	f := newFixture(t)
+	f.clock = time.Now()
+	m, _ := f.module(nil)
+	f.online(90 * time.Second)
+	m.sweep()
+	f.online(48*time.Hour + time.Minute)
+	f.stopReporting(48 * time.Hour)
+	other, log := f.module(nil)
+	other.takeOver()
+	other.sendPending()
+	if f.count(sessionCollection) != 0 || f.count(outboxCollection) != 0 || len(f.recv.events("logout")) != 0 {
+		t.Fatalf("sessions %d, waiting %d, sent %v", f.count(sessionCollection), f.count(outboxCollection), f.recv.events("logout"))
+	}
+	if !log.has("discarded 1 open sessions and 1 waiting events") {
+		t.Fatalf("log: %v", log.logs)
+	}
+	// Only once: what comes afterwards is reported.
+	_, sid := f.online(90 * time.Second)
 	other.sweep()
-	var closedAt int64
-	if err := f.db.QueryRow("SELECT (value->>'closedAt')::bigint FROM storage WHERE collection = $1 AND key = $2", outboxCollection, sid).Scan(&closedAt); err != nil {
+	if f.closedAt(sid) == 0 {
+		t.Fatal("a new logout was discarded")
+	}
+}
+
+// The runtime code starts writing as soon as it sees the ready mark, so old rows must be gone by then.
+func TestOldRowsAreGoneBeforeReady(t *testing.T) {
+	f := newFixture(t)
+	f.clock = time.Now()
+	m, _ := f.module(nil)
+	m.sweep()
+	f.online(48*time.Hour + time.Minute)
+	f.stopReporting(48 * time.Hour)
+	env := validEnv(map[string]string{EnvReportURL: f.recv.URL})
+	started, err := New(Options{Logger: &testLogger{}, Env: env, Node: "n", DB: *f.dsn, Count: func(string, map[string]string, int64) {}, Gauge: func(string, map[string]string, float64) {}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if closedAt != stopped+60_000 {
-		t.Fatalf("closed %d ms after reporting stopped", closedAt-stopped)
+	left := f.count(sessionCollection)
+	started.Shutdown()
+	if env[EnvReady] == "" || left != 0 {
+		t.Fatalf("ready %q, %d old rows", env[EnvReady], left)
 	}
 }
 

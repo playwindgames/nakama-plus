@@ -76,10 +76,11 @@ func (s *store) acquireLease(ctx context.Context) (held bool, gapFrom int64, err
 	defer cancelFn()
 	err = s.db.QueryRowContext(ctx, `
 INSERT INTO storage AS l (collection, key, user_id, value, version, read, write)
-VALUES ($1, $2, $3, jsonb_build_object('owner', $4::text, 'until', `+dbNowMs+` + $5::bigint, 'aliveAt', `+dbNowMs+`, 'gapFrom', 0, 'lastMinute', 0), md5($4::text), 0, 0)
+VALUES ($1, $2, $3, jsonb_build_object('owner', $4::text, 'until', `+dbNowMs+` + $5::bigint, 'aliveAt', `+dbNowMs+`, 'gapFrom', 0, 'gapTo', 0, 'lastMinute', 0), md5($4::text), 0, 0)
 ON CONFLICT (collection, key, user_id) DO UPDATE SET
 	value = l.value || jsonb_build_object('owner', $4::text, 'until', `+dbNowMs+` + $5::bigint, 'aliveAt', `+dbNowMs+`,
-		'gapFrom', CASE WHEN `+dbNowMs+` - (l.value->>'aliveAt')::bigint > $6::bigint THEN l.value->'aliveAt' ELSE l.value->'gapFrom' END),
+		'gapFrom', CASE WHEN `+dbNowMs+` - (l.value->>'aliveAt')::bigint > $6::bigint THEN l.value->'aliveAt' ELSE l.value->'gapFrom' END,
+		'gapTo', CASE WHEN `+dbNowMs+` - (l.value->>'aliveAt')::bigint > $6::bigint THEN to_jsonb(`+dbNowMs+`) ELSE l.value->'gapTo' END),
 	update_time = now()
 WHERE l.value->>'owner' = $4::text OR (l.value->>'until')::bigint < `+dbNowMs+`
 RETURNING (value->>'gapFrom')::bigint`,
@@ -210,6 +211,27 @@ SELECT $4, $3, $2, d.value, d.version, 0, 0 FROM d ON CONFLICT DO NOTHING`,
 func (s *store) dropOldOnlineCounts(ctx context.Context, age time.Duration) (int64, error) {
 	return s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND value->>'kind' = $3
 AND create_time < now() - $4::bigint * interval '1 millisecond'`, outboxCollection, systemUserID, kindCCU, age.Milliseconds())
+}
+
+// discard deletes sessions and events from before gapFrom, if the gap lasted longer than minGap. The gap ended when the
+// lease was taken again, which is recorded as gapTo.
+func (s *store) discard(ctx context.Context, gapFrom int64, minGap time.Duration) (sessions, events int64, err error) {
+	ctx, cancelFn := withTimeout(ctx)
+	defer cancelFn()
+	err = s.db.QueryRowContext(ctx, `
+WITH g AS (
+	SELECT 1 FROM storage WHERE collection = $1 AND key = $2 AND user_id = $3
+	AND (value->>'gapFrom')::bigint = $4::bigint AND (value->>'gapTo')::bigint - $4::bigint > $5::bigint
+), a AS (
+	DELETE FROM storage WHERE collection = $6 AND user_id = $3 AND EXISTS (SELECT 1 FROM g)
+	AND create_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
+), b AS (
+	DELETE FROM storage WHERE collection = $7 AND user_id = $3 AND EXISTS (SELECT 1 FROM g)
+	AND create_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
+)
+SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b)`,
+		leaseCollection, leaseKey, systemUserID, gapFrom, minGap.Milliseconds(), sessionCollection, outboxCollection).Scan(&sessions, &events)
+	return sessions, events, err
 }
 
 func (s *store) backlog(ctx context.Context) (count int64, oldest time.Duration, err error) {
