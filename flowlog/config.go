@@ -24,7 +24,7 @@ const (
 	// anything not listed is counted as "other". If empty, the login_channel column is left empty for everyone.
 	EnvChannels = "flowlog_channels"
 
-	// Who fills registernum, the number of registered accounts, in the online count line:
+	// Who fills registernum, the number of players who finished creating a character, in the online count line:
 	//   empty        nobody (default)
 	//   node names   comma separated; each listed node fills it on one line per interval, so a receiver can sum lines
 	//   *            every node fills it on every line, for a receiver that reads the latest line

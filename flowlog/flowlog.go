@@ -88,7 +88,7 @@ type Options struct {
 	RangeSessions func(fn func(userID string, vars map[string]string) bool)
 	// Count adds delta to a custom metrics counter.
 	Count func(name string, tags map[string]string, delta int64)
-	// CountRegistered returns the number of registered accounts. It may scan a large table.
+	// CountRegistered returns the number of players who finished creating a character. It may scan a large table.
 	CountRegistered func(ctx context.Context) (int64, error)
 }
 
@@ -316,12 +316,12 @@ func (m *Module) refreshRegisterNum(ctx context.Context) {
 	n, err := m.countRegistered(countCtx)
 	if err != nil {
 		if ctx.Err() == nil {
-			m.logger.Warn("flowlog: counting registered accounts failed after %s, keeping the previous value: %v", time.Since(start), err)
+			m.logger.Warn("flowlog: counting registered players failed after %s, keeping the previous value: %v", time.Since(start), err)
 		}
 		return
 	}
 	m.registerNum.Store(n)
-	m.logger.Debug("flowlog: counted %d registered accounts in %s", n, time.Since(start))
+	m.logger.Debug("flowlog: counted %d registered players in %s", n, time.Since(start))
 }
 
 // safeTick keeps a bug in this module from taking the game server down.

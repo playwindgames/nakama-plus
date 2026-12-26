@@ -3811,9 +3811,7 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
 		},
 		Count: metrics.CustomCounter,
 		CountRegistered: func(ctx context.Context) (int64, error) {
-			var n int64
-			err := db.QueryRowContext(ctx, "SELECT count(*) FROM users WHERE id <> '00000000-0000-0000-0000-000000000000'").Scan(&n)
-			return n, err
+			return countRegisteredPlayers(ctx, db)
 		},
 	})
 	if err != nil {
