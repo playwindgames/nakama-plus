@@ -1,0 +1,2333 @@
+L18-flowlog —— 流水上报与 ignore_forwarded_for，并入点见 471de9dd5、2e8ce54c6：
+
+feat(flowlog): L18 内置流水上报（UDP）；ignore_forwarded_for
+
+- 登出行、每分钟在线行由引擎拼好发出；注册行、登录行由后端用 nk.event 交给引擎发
+- flowlog_udp_addr 留空即关闭：不发、不查库。总注册数只数建完号的玩家
+- socket.ignore_forwarded_for 默认 false；四层负载均衡打开后，客户端 IP 只取连接来源
+
+diff --git a/flowlog/config.go b/flowlog/config.go
+new file mode 100644
+index 000000000..918bcbb5b
+--- /dev/null
++++ b/flowlog/config.go
+@@ -0,0 +1,119 @@
++package flowlog
++
++import (
++	"fmt"
++	"net"
++	"strconv"
++	"strings"
++	"time"
++
++	// Embedded so the configured timezone resolves even when the image ships without tzdata.
++	_ "time/tzdata"
++)
++
++// Keys read from the server configuration's runtime.env. Changing them requires a restart, not a rebuild.
++const (
++	EnvUDPAddr         = "flowlog_udp_addr"             // host:port of the log server. Empty disables the module.
++	EnvOnlineInterval  = "flowlog_online_interval_sec"  // Interval between online count lines. Default 60.
++	EnvReconnectWindow = "flowlog_reconnect_window_sec" // How long a player may be gone before a logout is sent. Default 60.
++	EnvShutdownTimeout = "flowlog_shutdown_timeout_sec" // Upper bound for flushing logouts on shutdown. Default 5.
++	EnvTimezone        = "flowlog_timezone"             // Timezone of dtEventTime. Default Asia/Taipei (UTC+8).
++	EnvZoneAreaID      = "flowlog_zone_area_id"         // zoneareaid column of the online count line.
++
++	// Comma separated login channels that get an online count line of their own. Clients choose the value they report, so
++	// anything not listed is counted as "other". If empty, the login_channel column is left empty for everyone.
++	EnvChannels = "flowlog_channels"
++
++	// Who fills registernum, the number of players who finished creating a character, in the online count line:
++	//   empty        nobody (default)
++	//   node names   comma separated; each listed node fills it on one line per interval, so a receiver can sum lines
++	//   *            every node fills it on every line, for a receiver that reads the latest line
++	EnvRegisterNumNodes    = "flowlog_registernum_nodes"
++	EnvRegisterNumInterval = "flowlog_registernum_interval_sec" // Interval between counts. Default 600.
++)
++
++type config struct {
++	addr            string
++	onlineInterval  time.Duration
++	reconnectWindow time.Duration
++	shutdownTimeout time.Duration
++	location        *time.Location
++	zoneAreaID      string
++	channels        map[string]bool
++
++	registerNumEveryLine bool
++	registerNumNodes     map[string]bool
++	registerNumInterval  time.Duration
++}
++
++// parseConfig returns nil if the module is disabled. Every error names the offending key.
++func parseConfig(env map[string]string) (*config, error) {
++	addr := strings.TrimSpace(env[EnvUDPAddr])
++	if addr == "" {
++		return nil, nil
++	}
++	host, port, err := net.SplitHostPort(addr)
++	if err != nil || host == "" {
++		return nil, fmt.Errorf("flowlog: %s must be host:port, got %q", EnvUDPAddr, addr)
++	}
++	if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
++		return nil, fmt.Errorf("flowlog: %s must have a port between 1 and 65535, got %q", EnvUDPAddr, addr)
++	}
++
++	c := &config{addr: addr, zoneAreaID: sanitizeField(strings.TrimSpace(env[EnvZoneAreaID]))}
++	if c.onlineInterval, err = parseSeconds(env, EnvOnlineInterval, 60, 1, 3600); err != nil {
++		return nil, err
++	}
++	if c.reconnectWindow, err = parseSeconds(env, EnvReconnectWindow, 60, 1, 3600); err != nil {
++		return nil, err
++	}
++	if c.shutdownTimeout, err = parseSeconds(env, EnvShutdownTimeout, 5, 1, 60); err != nil {
++		return nil, err
++	}
++	if c.registerNumInterval, err = parseSeconds(env, EnvRegisterNumInterval, 600, 10, 86400); err != nil {
++		return nil, err
++	}
++	c.channels = make(map[string]bool)
++	for _, name := range strings.Split(env[EnvChannels], ",") {
++		if name = strings.TrimSpace(name); name == "" {
++			continue
++		}
++		if name != sanitizeField(name) {
++			return nil, fmt.Errorf("flowlog: %s must not contain separators or line breaks, got %q", EnvChannels, name)
++		}
++		c.channels[name] = true
++	}
++	c.registerNumNodes = make(map[string]bool)
++	for _, name := range strings.Split(env[EnvRegisterNumNodes], ",") {
++		switch name = strings.TrimSpace(name); name {
++		case "":
++		case "*":
++			c.registerNumEveryLine = true
++		default:
++			c.registerNumNodes[name] = true
++		}
++	}
++	if c.registerNumEveryLine && len(c.registerNumNodes) > 0 {
++		return nil, fmt.Errorf("flowlog: %s must be either * or a list of node names, got %q", EnvRegisterNumNodes, env[EnvRegisterNumNodes])
++	}
++	tz := strings.TrimSpace(env[EnvTimezone])
++	if tz == "" {
++		tz = "Asia/Taipei"
++	}
++	if c.location, err = time.LoadLocation(tz); err != nil {
++		return nil, fmt.Errorf("flowlog: %s is not a known timezone: %q", EnvTimezone, tz)
++	}
++	return c, nil
++}
++
++func parseSeconds(env map[string]string, key string, def, min, max int) (time.Duration, error) {
++	raw := strings.TrimSpace(env[key])
++	if raw == "" {
++		return time.Duration(def) * time.Second, nil
++	}
++	v, err := strconv.Atoi(raw)
++	if err != nil || v < min || v > max {
++		return 0, fmt.Errorf("flowlog: %s must be a whole number of seconds between %d and %d, got %q", key, min, max, raw)
++	}
++	return time.Duration(v) * time.Second, nil
++}
+diff --git a/flowlog/flowlog.go b/flowlog/flowlog.go
+new file mode 100644
+index 000000000..a4ec7225c
+--- /dev/null
++++ b/flowlog/flowlog.go
+@@ -0,0 +1,649 @@
++// Package flowlog sends pipe-separated player activity lines to an external log server over UDP.
++//
++// Responsibilities are split with the game's runtime code:
++//
++//   - Runtime code (JS) owns the columns. It builds complete register and login lines and hands them over with
++//     nk.event("flowlog", {...}), see the Prop constants.
++//   - This module does what runtime code cannot: send UDP, send a logout line once a player is gone, and send the
++//     number of online players at a fixed interval.
++//
++// Who is online is always read from the live session registry. Session start/end events are deliberately not used:
++// they are handled by several workers without ordering, and are dropped when the event queue is full, so counters or
++// logouts derived from them would drift.
++package flowlog
++
++import (
++	"context"
++	"errors"
++	"net"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"time"
++
++	"github.com/doublemo/nakama-common/api"
++	"github.com/doublemo/nakama-common/runtime"
++)
++
++// EventName is the name of the custom event that carries a line.
++const EventName = "flowlog"
++
++// Properties of the custom event.
++const (
++	PropLine       = "line"        // Required. The complete line; the first column is the table name.
++	PropCols       = "cols"        // Optional. Expected column count; a line that does not match is rejected.
++	PropUserID     = "user_id"     // PlayerLogin only. The Nakama user ID.
++	PropTimeCol    = "time_col"    // PlayerLogin only. 0-based index of dtEventTime, rewritten for the logout line.
++	PropTimekeyCol = "timekey_col" // PlayerLogin only. 0-based index of timekey, rewritten for the logout line.
++	PropPlatform   = "platform"    // PlayerLogin only, optional: ios, android or pc.
++)
++
++const (
++	tableRegister = "PlayerRegister"
++	tableLogin    = "PlayerLogin"
++	tableLogout   = "PlayerLogout"
++	tableOnline   = "onlinecnt"
++
++	// varChannel is the session variable the client sets on authentication to report its login channel.
++	varChannel = "channel"
++	// otherChannel stands for every channel that is not configured.
++	otherChannel = "other"
++
++	// noUserID is how the server formats a missing user ID.
++	noUserID = "00000000-0000-0000-0000-000000000000"
++
++	timeLayout = "2006-01-02 15:04:05"
++
++	metricSent       = "flowlog_lines_sent"
++	metricSendErrors = "flowlog_send_errors"
++	metricRejected   = "flowlog_lines_rejected"
++	metricSuppressed = "flowlog_logins_suppressed"
++
++	pollInterval  = time.Second
++	dialTimeout   = 2 * time.Second
++	redialBackoff = 30 * time.Second
++
++	// Lines are paced at 2000 per second, because UDP has no back pressure: a default Linux receive buffer holds only a
++	// few hundred lines, and whatever a mass disconnect or a shutdown sends beyond that is lost without an error.
++	burstLines = 20
++	burstPause = 10 * time.Millisecond
++
++	countTimeout = 30 * time.Second
++
++	failureLogInterval = time.Minute
++)
++
++var errNotConnected = errors.New("log server address is not resolved")
++
++// Options are the server facilities the module depends on.
++type Options struct {
++	Logger runtime.Logger
++	Env    map[string]string
++	// Node is the name of this server.
++	Node string
++	// RangeSessions calls fn for every live session on this node until fn returns false.
++	RangeSessions func(fn func(userID string, vars map[string]string) bool)
++	// Count adds delta to a custom metrics counter.
++	Count func(name string, tags map[string]string, delta int64)
++	// CountRegistered returns the number of players who finished creating a character. It may scan a large table.
++	CountRegistered func(ctx context.Context) (int64, error)
++}
++
++// player is someone whose login line was sent and whose logout line is still owed.
++type player struct {
++	cols        []string
++	timeCol     int
++	timekeyCol  int
++	platform    string
++	absentSince time.Time // Zero while the player has a live session.
++}
++
++type Module struct {
++	logger        runtime.Logger
++	config        *config
++	rangeSessions func(fn func(userID string, vars map[string]string) bool)
++	count         func(name string, tags map[string]string, delta int64)
++	now           func() time.Time
++
++	countRegistered func(ctx context.Context) (int64, error)
++	registerNum     atomic.Int64 // Negative until the first count succeeds.
++
++	// write sends one datagram. Replaced in tests.
++	write func(payload []byte) error
++
++	mu      sync.Mutex
++	players map[string]*player // By user ID.
++	closed  bool               // Set on shutdown: nothing will observe later logins, so their logout is sent right away.
++
++	nextOnline time.Time // Only used by the loop.
++	backlog    []string  // Logout lines the loop had no time to send. Only used by the loop, then by Shutdown.
++
++	connMu   sync.Mutex
++	conn     net.Conn
++	stale    bool // The last write failed, the address may have moved.
++	nextDial time.Time
++
++	failMu      sync.Mutex
++	failures    int // Not logged yet.
++	lastFailure error
++	nextFailLog time.Time
++
++	stopOnce sync.Once
++	stopCh   chan struct{}
++	doneCh   chan struct{}
++}
++
++// New validates the configuration and starts the module. It returns nil without an error if no address is configured.
++func New(opts Options) (*Module, error) {
++	c, err := parseConfig(opts.Env)
++	if err != nil {
++		return nil, err
++	}
++	if c == nil {
++		opts.Logger.Info("flowlog disabled: %s is empty", EnvUDPAddr)
++		return nil, nil
++	}
++	m := newModule(c, opts)
++	m.write = m.writeUDP
++	// A log server that cannot be resolved must not keep the game server from starting; the loop keeps retrying.
++	m.dial()
++	go m.loop()
++	registerNum := "off"
++	if c.registerNumEveryLine || c.registerNumNodes[opts.Node] {
++		go m.registerNumLoop()
++		registerNum = "on one line per interval"
++		if c.registerNumEveryLine {
++			registerNum = "on every line"
++		}
++	}
++	opts.Logger.Info("flowlog enabled: udp %s, online interval %s, reconnect window %s, timezone %s, %d channels, node %s: registernum %s",
++		c.addr, c.onlineInterval, c.reconnectWindow, c.location, len(c.channels), opts.Node, registerNum)
++	return m, nil
++}
++
++func newModule(c *config, opts Options) *Module {
++	m := &Module{
++		logger:        opts.Logger,
++		config:        c,
++		rangeSessions: opts.RangeSessions,
++		count:         opts.Count,
++		now:           time.Now,
++		players:       make(map[string]*player),
++		stopCh:        make(chan struct{}),
++		doneCh:        make(chan struct{}),
++
++		countRegistered: opts.CountRegistered,
++	}
++	m.registerNum.Store(-1)
++	m.nextOnline = nextBoundary(m.now(), c.onlineInterval)
++	return m
++}
++
++// OnEvent handles custom events. Register it as a Go runtime event function.
++func (m *Module) OnEvent(_ context.Context, _ runtime.Logger, evt *api.Event) {
++	// Clients can submit events of any name through the public API; those are marked external and must not be able to
++	// forge lines.
++	if evt.GetName() != EventName || evt.GetExternal() {
++		return
++	}
++
++	props := evt.GetProperties()
++	line := sanitizeLine(props[PropLine])
++	cols := strings.Split(line, "|")
++	table := cols[0]
++	if table == "" {
++		m.reject(table, "empty_table", "line has no table name")
++		return
++	}
++	if raw := props[PropCols]; raw != "" {
++		if want, err := strconv.Atoi(raw); err != nil || want != len(cols) {
++			// Usually an unescaped separator inside a field. Sending it would shift every later column.
++			m.reject(table, "column_count", "line has "+strconv.Itoa(len(cols))+" columns, expected "+raw)
++			return
++		}
++	}
++
++	if table != tableLogin {
++		m.send(table, line)
++		return
++	}
++	m.onLogin(line, cols, props)
++}
++
++func (m *Module) onLogin(line string, cols []string, props map[string]string) {
++	userID := props[PropUserID]
++	timeCol, timeErr := strconv.Atoi(props[PropTimeCol])
++	timekeyCol, timekeyErr := strconv.Atoi(props[PropTimekeyCol])
++	if userID == "" || timeErr != nil || timekeyErr != nil || timeCol < 1 || timeCol >= len(cols) || timekeyCol < 1 || timekeyCol >= len(cols) {
++		// The login itself is valid data, but no logout can be derived from it.
++		m.count(metricRejected, map[string]string{"table": tableLogout, "reason": "bad_login_props"}, 1)
++		m.logger.Warn("flowlog: login line without a usable %s, %s or %s, its logout will be missing", PropUserID, PropTimeCol, PropTimekeyCol)
++		m.send(tableLogin, line)
++		return
++	}
++
++	next := &player{cols: cols, timeCol: timeCol, timekeyCol: timekeyCol, platform: strings.ToLower(props[PropPlatform])}
++	now := m.now()
++
++	m.mu.Lock()
++	prev := m.players[userID]
++	if prev != nil && !m.expired(prev, now) {
++		// A reconnect within the window, or a second session of the same player: one login and one logout in total.
++		m.players[userID] = next
++		m.mu.Unlock()
++		m.count(metricSuppressed, nil, 1)
++		return
++	}
++	closed := m.closed
++	if closed {
++		delete(m.players, userID)
++	} else {
++		m.players[userID] = next
++	}
++	m.mu.Unlock()
++
++	if prev != nil {
++		m.send(tableLogout, m.logoutLine(prev, prev.absentSince))
++	}
++	m.send(tableLogin, line)
++	if closed {
++		m.send(tableLogout, m.logoutLine(next, now))
++	}
++}
++
++func (m *Module) expired(p *player, now time.Time) bool {
++	return !p.absentSince.IsZero() && now.Sub(p.absentSince) >= m.config.reconnectWindow
++}
++
++func (m *Module) logoutLine(p *player, at time.Time) string {
++	cols := append([]string(nil), p.cols...)
++	cols[0] = tableLogout
++	cols[p.timeCol] = at.In(m.config.location).Format(timeLayout)
++	cols[p.timekeyCol] = strconv.FormatInt(at.Unix(), 10)
++	return strings.Join(cols, "|")
++}
++
++func (m *Module) loop() {
++	defer close(m.doneCh)
++	ticker := time.NewTicker(pollInterval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-m.stopCh:
++			return
++		case <-ticker.C:
++			// Both can be ready after a long tick, and select picks either.
++			select {
++			case <-m.stopCh:
++				return
++			default:
++			}
++			m.safeTick()
++		}
++	}
++}
++
++// registerNumLoop counts in its own goroutine, so a slow count never delays an online count line.
++func (m *Module) registerNumLoop() {
++	ctx, cancelFn := context.WithCancel(context.Background())
++	defer cancelFn()
++	go func() {
++		select {
++		case <-m.stopCh:
++			cancelFn()
++		case <-ctx.Done():
++		}
++	}()
++	ticker := time.NewTicker(m.config.registerNumInterval)
++	defer ticker.Stop()
++	for {
++		m.refreshRegisterNum(ctx)
++		select {
++		case <-m.stopCh:
++			return
++		case <-ticker.C:
++		}
++	}
++}
++
++func (m *Module) refreshRegisterNum(ctx context.Context) {
++	countCtx, cancelFn := context.WithTimeout(ctx, countTimeout)
++	defer cancelFn()
++	start := time.Now()
++	n, err := m.countRegistered(countCtx)
++	if err != nil {
++		if ctx.Err() == nil {
++			m.logger.Warn("flowlog: counting registered players failed after %s, keeping the previous value: %v", time.Since(start), err)
++		}
++		return
++	}
++	m.registerNum.Store(n)
++	m.logger.Debug("flowlog: counted %d registered players in %s", n, time.Since(start))
++}
++
++// safeTick keeps a bug in this module from taking the game server down.
++func (m *Module) safeTick() {
++	defer func() {
++		if r := recover(); r != nil {
++			m.logger.Error("flowlog: recovered from panic: %v", r)
++		}
++	}()
++	m.dial()
++	m.tick(m.now())
++}
++
++// tick compares the players owed a logout with the live sessions, and sends the online count when it is due.
++func (m *Module) tick(now time.Time) {
++	m.logFailures(false)
++	online := m.onlinePlayers()
++
++	var logouts []string
++	platforms := make(map[string]string, len(online))
++	m.mu.Lock()
++	for userID, p := range m.players {
++		if _, ok := online[userID]; ok {
++			p.absentSince = time.Time{}
++			platforms[userID] = p.platform
++			continue
++		}
++		if p.absentSince.IsZero() {
++			p.absentSince = now
++		}
++		if m.expired(p, now) {
++			logouts = append(logouts, m.logoutLine(p, p.absentSince))
++			delete(m.players, userID)
++		}
++	}
++	m.mu.Unlock()
++
++	if sent := m.sendPaced(tableLogout, logouts, burstLines, m.stopCh); sent < len(logouts) {
++		m.backlog = append(m.backlog, logouts[sent:]...)
++		return
++	}
++
++	if !now.Before(m.nextOnline) {
++		// Nodes tick at different moments of a second. Lines carry the planned time, so a receiver can group by it.
++		m.sendPaced(tableOnline, m.onlineLines(online, platforms, now.Truncate(m.config.onlineInterval)), burstLines, m.stopCh)
++		m.nextOnline = nextBoundary(now, m.config.onlineInterval)
++	}
++}
++
++// onlinePlayers returns the login channel of every player with a live session on this node.
++func (m *Module) onlinePlayers() map[string]string {
++	online := make(map[string]string)
++	m.rangeSessions(func(userID string, vars map[string]string) bool {
++		if userID == "" || userID == noUserID {
++			return true
++		}
++		channel := m.channel(vars[varChannel])
++		if seen, ok := online[userID]; !ok || preferChannel(channel, seen) {
++			online[userID] = channel
++		}
++		return true
++	})
++	return online
++}
++
++// channel maps what a client reported to one of the configured channels.
++func (m *Module) channel(reported string) string {
++	switch {
++	case reported == "" || len(m.config.channels) == 0:
++		return ""
++	case m.config.channels[reported]:
++		return reported
++	}
++	return otherChannel
++}
++
++// preferChannel makes the channel of a player with several sessions independent of their order: a configured channel
++// wins over another one, which wins over none.
++func preferChannel(channel, over string) bool {
++	rank := func(c string) int {
++		switch c {
++		case "":
++			return 2
++		case otherChannel:
++			return 1
++		}
++		return 0
++	}
++	if a, b := rank(channel), rank(over); a != b {
++		return a < b
++	}
++	return channel < over
++}
++
++// onlineLines builds one line per login channel, or a single zero line so that a silent node can be told apart from an
++// empty one. Columns:
++//
++//	onlinecnt|dtEventTime|login_channel|timekey|country|countryID|zoneareaid|ios|android|pc|all|onlinecnt|registernum
++//
++// country and countryID need an IP database and are empty. registernum is empty unless this node is configured to fill
++// it and has counted at least once; it is never reported as 0 for lack of a value.
++func (m *Module) onlineLines(online, platforms map[string]string, now time.Time) []string {
++	type counts struct{ ios, android, pc, all int }
++	byChannel := make(map[string]*counts)
++	for userID, channel := range online {
++		c := byChannel[channel]
++		if c == nil {
++			c = &counts{}
++			byChannel[channel] = c
++		}
++		c.all++
++		switch platforms[userID] {
++		case "ios":
++			c.ios++
++		case "android":
++			c.android++
++		case "pc":
++			c.pc++
++		}
++	}
++	if len(byChannel) == 0 {
++		byChannel[""] = &counts{}
++	}
++	channels := make([]string, 0, len(byChannel))
++	for channel := range byChannel {
++		channels = append(channels, channel)
++	}
++	sort.Strings(channels)
++
++	lines := make([]string, 0, len(channels))
++	for i, channel := range channels {
++		c := byChannel[channel]
++		registerNum := ""
++		if n := m.registerNum.Load(); n >= 0 && (i == 0 || m.config.registerNumEveryLine) {
++			registerNum = strconv.FormatInt(n, 10)
++		}
++		lines = append(lines, strings.Join([]string{
++			tableOnline, now.In(m.config.location).Format(timeLayout), channel, strconv.FormatInt(now.Unix(), 10),
++			"", "", m.config.zoneAreaID,
++			strconv.Itoa(c.ios), strconv.Itoa(c.android), strconv.Itoa(c.pc), strconv.Itoa(c.all), strconv.Itoa(c.all), registerNum,
++		}, "|"))
++	}
++	return lines
++}
++
++// ShutdownTimeout is the longest Shutdown should be allowed to take.
++func (m *Module) ShutdownTimeout() time.Duration {
++	return m.config.shutdownTimeout
++}
++
++// Shutdown sends the logout line of every player still known to this node. The server does not close client sessions
++// before it exits, so this covers players who are online as well as those inside their reconnect window.
++func (m *Module) Shutdown(ctx context.Context) {
++	m.stopOnce.Do(func() { close(m.stopCh) })
++	defer m.logFailures(true)
++	select {
++	case <-m.doneCh:
++	case <-ctx.Done():
++	}
++
++	var lines []string
++	select {
++	case <-m.doneCh:
++		lines = m.backlog
++	default: // The loop is still running and owns the backlog.
++	}
++
++	now := m.now()
++	m.mu.Lock()
++	m.closed = true
++	for _, p := range m.players {
++		at := p.absentSince
++		if at.IsZero() {
++			at = now
++		}
++		lines = append(lines, m.logoutLine(p, at))
++	}
++	m.players = make(map[string]*player)
++	m.mu.Unlock()
++
++	burst := burstLines
++	if deadline, ok := ctx.Deadline(); ok {
++		burst = shutdownBurst(len(lines), time.Until(deadline))
++	}
++	if handled := m.sendPaced(tableLogout, lines, burst, ctx.Done()); handled < len(lines) {
++		m.logger.Warn("flowlog shutdown timed out: %d of %d logout lines were not sent", len(lines)-handled, len(lines))
++		return
++	}
++	m.logger.Info("flowlog shutdown: flushed %d logout lines", len(lines))
++}
++
++// shutdownBurst keeps the normal pace if all lines fit into the time left, and only then goes as fast as it has to.
++func shutdownBurst(lines int, left time.Duration) int {
++	// A fifth of the time is kept as a margin for pauses that take longer than requested.
++	bursts := int(left * 4 / 5 / burstPause)
++	if bursts < 1 {
++		bursts = 1
++	}
++	return max(burstLines, (lines+bursts-1)/bursts)
++}
++
++// sendPaced returns how many lines were handled before cancel fired.
++func (m *Module) sendPaced(table string, lines []string, burst int, cancel <-chan struct{}) int {
++	for i, line := range lines {
++		if i > 0 && i%burst == 0 {
++			select {
++			case <-cancel:
++				return i
++			case <-time.After(burstPause):
++			}
++		}
++		m.send(table, line)
++	}
++	return len(lines)
++}
++
++func (m *Module) send(table, line string) {
++	err := m.write([]byte(line))
++	if errors.Is(err, syscall.ECONNREFUSED) {
++		// This is about an earlier line, already counted as sent; the current one has not left yet. The table of the lost
++		// line is not known.
++		m.sendFailed("unknown", err)
++		err = m.write([]byte(line))
++	}
++	if err != nil {
++		m.sendFailed(metricTable(table), err)
++		return
++	}
++	m.count(metricSent, map[string]string{"table": metricTable(table)}, 1)
++}
++
++func (m *Module) sendFailed(table string, err error) {
++	m.count(metricSendErrors, map[string]string{"table": table}, 1)
++	m.failMu.Lock()
++	m.failures++
++	m.lastFailure = err
++	m.failMu.Unlock()
++	m.logFailures(false)
++}
++
++// logFailures sums up failed lines in at most one warning per interval, because an unreachable log server fails every
++// line. The loop calls it as well, so the last failures of a series are not left out.
++func (m *Module) logFailures(force bool) {
++	now := m.now()
++	m.failMu.Lock()
++	n, err := m.failures, m.lastFailure
++	if n == 0 || (!force && now.Before(m.nextFailLog)) {
++		m.failMu.Unlock()
++		return
++	}
++	m.failures = 0
++	m.nextFailLog = now.Add(failureLogInterval)
++	m.failMu.Unlock()
++	m.logger.Warn("flowlog: %d line(s) lost since the last warning of this kind, most recent error: %v", n, err)
++}
++
++func (m *Module) reject(table, reason, detail string) {
++	m.count(metricRejected, map[string]string{"table": metricTable(table), "reason": reason}, 1)
++	m.logger.Warn("flowlog: rejected a %s line: %s", metricTable(table), detail)
++}
++
++// metricTable bounds the number of distinct metric labels.
++func metricTable(table string) string {
++	switch table {
++	case tableRegister, tableLogin, tableLogout, tableOnline:
++		return table
++	}
++	return "other"
++}
++
++func (m *Module) dial() {
++	m.connMu.Lock()
++	needed := (m.conn == nil || m.stale) && !m.now().Before(m.nextDial)
++	if needed {
++		m.nextDial = m.now().Add(redialBackoff)
++	}
++	m.connMu.Unlock()
++	if !needed {
++		return
++	}
++	conn, err := net.DialTimeout("udp", m.config.addr, dialTimeout)
++	if err != nil {
++		m.logger.Warn("flowlog: cannot resolve log server %s, retrying in %s: %v", m.config.addr, redialBackoff, err)
++		return
++	}
++	m.connMu.Lock()
++	old := m.conn
++	m.conn, m.stale = conn, false
++	m.connMu.Unlock()
++	if old != nil {
++		_ = old.Close()
++	}
++}
++
++func (m *Module) writeUDP(payload []byte) error {
++	m.connMu.Lock()
++	conn := m.conn
++	m.connMu.Unlock()
++	if conn == nil {
++		return errNotConnected
++	}
++	_, err := conn.Write(payload)
++	if err != nil {
++		// Keep using the connection, a refused port may come back, but let the loop resolve the address again.
++		m.connMu.Lock()
++		m.stale = true
++		m.connMu.Unlock()
++	}
++	return err
++}
++
++// nextBoundary aligns online counts to the wall clock.
++func nextBoundary(now time.Time, interval time.Duration) time.Time {
++	return now.Truncate(interval).Add(interval)
++}
++
++var lineReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\x00", " ")
++
++func sanitizeLine(s string) string {
++	return lineReplacer.Replace(s)
++}
++
++func sanitizeField(s string) string {
++	return strings.ReplaceAll(sanitizeLine(s), "|", " ")
++}
+diff --git a/flowlog/flowlog_test.go b/flowlog/flowlog_test.go
+new file mode 100644
+index 000000000..4f7975abb
+--- /dev/null
++++ b/flowlog/flowlog_test.go
+@@ -0,0 +1,869 @@
++package flowlog
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"math/rand"
++	"net"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/doublemo/nakama-common/api"
++	"github.com/doublemo/nakama-common/runtime"
++)
++
++type testLogger struct{}
++
++func (testLogger) Debug(string, ...interface{})                       {}
++func (testLogger) Info(string, ...interface{})                        {}
++func (testLogger) Warn(string, ...interface{})                        {}
++func (testLogger) Error(string, ...interface{})                       {}
++func (l testLogger) WithField(string, interface{}) runtime.Logger     { return l }
++func (l testLogger) WithFields(map[string]interface{}) runtime.Logger { return l }
++func (testLogger) Fields() map[string]interface{}                     { return nil }
++
++// recordingLogger keeps messages of level info and above.
++type recordingLogger struct {
++	testLogger
++	mu   sync.Mutex
++	info []string
++	warn []string
++}
++
++func (l *recordingLogger) Info(format string, v ...interface{}) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.info = append(l.info, fmt.Sprintf(format, v...))
++}
++
++func (l *recordingLogger) Warn(format string, v ...interface{}) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.warn = append(l.warn, fmt.Sprintf(format, v...))
++}
++
++type liveSession struct {
++	userID string
++	vars   map[string]string
++}
++
++type harness struct {
++	t        *testing.T
++	m        *Module
++	mu       sync.Mutex
++	now      time.Time
++	sessions map[string]liveSession // By session ID.
++	lines    []string
++	counts   map[string]int64
++	writeErr error
++}
++
++// 2026-12-18 12:00:00 UTC = 20:00:00 in Taipei.
++var testStart = time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
++
++func newHarness(t *testing.T, env map[string]string) *harness {
++	t.Helper()
++	h := &harness{t: t, now: testStart, sessions: map[string]liveSession{}, counts: map[string]int64{}}
++	full := map[string]string{EnvUDPAddr: "127.0.0.1:9"}
++	for k, v := range env {
++		full[k] = v
++	}
++	c, err := parseConfig(full)
++	if err != nil {
++		t.Fatal(err)
++	}
++	h.m = newModule(c, Options{
++		Logger: testLogger{},
++		RangeSessions: func(fn func(string, map[string]string) bool) {
++			h.mu.Lock()
++			defer h.mu.Unlock()
++			for _, s := range h.sessions {
++				if !fn(s.userID, s.vars) {
++					return
++				}
++			}
++		},
++		Count: func(name string, tags map[string]string, delta int64) {
++			h.mu.Lock()
++			defer h.mu.Unlock()
++			h.counts[name+"/"+tags["table"]] += delta
++		},
++	})
++	h.m.now = func() time.Time { return h.now }
++	h.m.nextOnline = nextBoundary(h.now, c.onlineInterval)
++	h.m.write = func(b []byte) error {
++		h.mu.Lock()
++		defer h.mu.Unlock()
++		if h.writeErr != nil {
++			return h.writeErr
++		}
++		h.lines = append(h.lines, string(b))
++		return nil
++	}
++	close(h.m.doneCh) // The loop is not running; tests call tick directly.
++	return h
++}
++
++func (h *harness) connect(sid, userID string) { h.sessions[sid] = liveSession{userID: userID} }
++func (h *harness) disconnect(sid string)      { delete(h.sessions, sid) }
++func (h *harness) advance(d time.Duration)    { h.now = h.now.Add(d); h.m.tick(h.now) }
++func (h *harness) event(props map[string]string) {
++	h.m.OnEvent(context.Background(), nil, &api.Event{Name: EventName, Properties: props})
++}
++
++func loginProps(userID, name string) map[string]string {
++	return map[string]string{
++		PropLine: "PlayerLogin|srv|2026-12-18 20:00:00|" + userID + "|" + name + "|1797595200", PropCols: "6",
++		PropUserID: userID, PropTimeCol: "2", PropTimekeyCol: "5", PropPlatform: "ios",
++	}
++}
++
++func (h *harness) login(userID string) { h.event(loginProps(userID, "Nina")) }
++
++// take returns the lines of one table and forgets everything sent so far.
++func (h *harness) take(table string) []string {
++	var out []string
++	for _, l := range h.lines {
++		if strings.HasPrefix(l, table+"|") {
++			out = append(out, l)
++		}
++	}
++	h.lines = nil
++	return out
++}
++
++func (h *harness) expect(table string, want ...string) {
++	h.t.Helper()
++	if got := h.take(table); strings.Join(got, "\n") != strings.Join(want, "\n") {
++		h.t.Fatalf("%s lines:\n got %q\nwant %q", table, got, want)
++	}
++}
++
++func TestConfig(t *testing.T) {
++	if c, err := parseConfig(map[string]string{EnvTimezone: "nope"}); c != nil || err != nil {
++		t.Fatalf("no address must disable the module, got %v %v", c, err)
++	}
++	c, err := parseConfig(map[string]string{EnvUDPAddr: " log.example:9000 "})
++	if err != nil || c.addr != "log.example:9000" || c.onlineInterval != time.Minute || c.reconnectWindow != time.Minute || c.shutdownTimeout != 5*time.Second || c.location.String() != "Asia/Taipei" {
++		t.Fatalf("unexpected defaults: %+v %v", c, err)
++	}
++	for _, tc := range []struct{ key, value string }{
++		{EnvUDPAddr, "log.example"}, {EnvUDPAddr, ":9000"}, {EnvUDPAddr, "h:0"}, {EnvUDPAddr, "h:65536"}, {EnvUDPAddr, "h:udp"},
++		{EnvOnlineInterval, "0"}, {EnvOnlineInterval, "60s"}, {EnvReconnectWindow, "0"}, {EnvChannels, "Guest,a|b"}, {EnvShutdownTimeout, "61"}, {EnvRegisterNumInterval, "9"}, {EnvRegisterNumNodes, "*,n1"}, {EnvTimezone, "Asia/Nowhere"},
++	} {
++		env := map[string]string{EnvUDPAddr: "h:1"}
++		env[tc.key] = tc.value
++		if _, err := parseConfig(env); err == nil || !strings.Contains(err.Error(), tc.key) {
++			t.Errorf("%s=%q: error must name the key, got %v", tc.key, tc.value, err)
++		}
++	}
++}
++
++func TestNewDisabledWithoutAddress(t *testing.T) {
++	if m, err := New(Options{Logger: testLogger{}}); m != nil || err != nil {
++		t.Fatalf("got %v %v", m, err)
++	}
++}
++
++func TestUnresolvableAddressDoesNotBlockStartup(t *testing.T) {
++	counts := map[string]int64{}
++	var mu sync.Mutex
++	m, err := New(Options{Logger: testLogger{}, Env: map[string]string{EnvUDPAddr: "flowlog.invalid:9000"},
++		RangeSessions: func(func(string, map[string]string) bool) {},
++		Count:         func(n string, _ map[string]string, d int64) { mu.Lock(); counts[n] += d; mu.Unlock() }})
++	if err != nil {
++		t.Fatal(err)
++	}
++	m.OnEvent(context.Background(), nil, &api.Event{Name: EventName, Properties: map[string]string{PropLine: "PlayerRegister|a"}})
++	m.Shutdown(context.Background())
++	mu.Lock()
++	defer mu.Unlock()
++	if counts[metricSendErrors] != 1 {
++		t.Fatalf("unsent line must be counted: %v", counts)
++	}
++}
++
++func TestLoginThenLogoutAfterWindow(t *testing.T) {
++	h := newHarness(t, nil)
++	h.connect("s1", "u1")
++	h.login("u1")
++	h.expect(tableLogin, "PlayerLogin|srv|2026-12-18 20:00:00|u1|Nina|1797595200")
++	h.advance(10 * time.Second)
++	h.disconnect("s1")
++	h.advance(time.Second) // Noticed gone at 20:00:11.
++	h.advance(59 * time.Second)
++	h.expect(tableLogout)
++	h.advance(time.Second)
++	// The logout carries the time the player left, not the time the window closed.
++	h.expect(tableLogout, "PlayerLogout|srv|2026-12-18 20:00:11|u1|Nina|1797595211")
++	h.advance(time.Hour)
++	h.expect(tableLogout)
++}
++
++func TestReconnect(t *testing.T) {
++	for _, tc := range []struct {
++		name           string
++		gone           time.Duration
++		logins, logout int
++	}{{"within window", 59 * time.Second, 0, 0}, {"after window", 61 * time.Second, 1, 1}} {
++		t.Run(tc.name, func(t *testing.T) {
++			h := newHarness(t, nil)
++			h.connect("s1", "u1")
++			h.login("u1")
++			h.disconnect("s1")
++			h.advance(time.Second)
++			h.lines = nil
++			h.now = h.now.Add(tc.gone) // No tick: the login itself has to notice the expired window.
++			h.connect("s2", "u1")
++			h.login("u1")
++			logins, logouts := 0, 0
++			for _, l := range h.lines {
++				if strings.HasPrefix(l, tableLogin+"|") {
++					logins++
++				} else if strings.HasPrefix(l, tableLogout+"|") {
++					logouts++
++				}
++			}
++			if logins != tc.logins || logouts != tc.logout {
++				t.Fatalf("got %d logins %d logouts: %q", logins, logouts, h.lines)
++			}
++			h.lines = nil
++			h.advance(time.Hour)
++			h.expect(tableLogout) // Still online.
++		})
++	}
++}
++
++func TestReconnectWithoutNewLoginCancelsLogout(t *testing.T) {
++	h := newHarness(t, nil)
++	h.connect("s1", "u1")
++	h.login("u1")
++	h.disconnect("s1")
++	h.advance(time.Second)
++	h.connect("s2", "u1")
++	h.advance(30 * time.Second)
++	h.advance(time.Hour)
++	h.expect(tableLogout)
++
++	// A later departure starts a window of its own instead of continuing the earlier one.
++	h.disconnect("s2")
++	h.advance(time.Second)
++	h.expect(tableLogout)
++	h.advance(time.Minute)
++	h.expect(tableLogout, "PlayerLogout|srv|2026-12-18 21:00:32|u1|Nina|1797598832")
++}
++
++func TestTwoSessionsOfOnePlayer(t *testing.T) {
++	h := newHarness(t, nil)
++	h.connect("s1", "u1")
++	h.login("u1")
++	h.connect("s2", "u1")
++	h.login("u1")
++	if got := h.take(tableLogin); len(got) != 1 {
++		t.Fatalf("want one login, got %q", got)
++	}
++	h.disconnect("s1")
++	h.advance(5 * time.Minute)
++	if got := h.take(tableOnline); len(got) != 1 || !strings.HasSuffix(got[0], "|1|0|0|1|1|") {
++		t.Fatalf("two sessions must count as one player: %q", got)
++	}
++	h.expect(tableLogout)
++	h.disconnect("s2")
++	h.advance(time.Second)
++	h.advance(time.Minute)
++	if got := h.take(tableLogout); len(got) != 1 {
++		t.Fatalf("want one logout, got %q", got)
++	}
++}
++
++// The login event is handled after the player has already left, so no end notification will ever follow it.
++func TestLoginHandledAfterSessionEnded(t *testing.T) {
++	h := newHarness(t, nil)
++	h.login("u1")
++	h.advance(time.Second)
++	h.advance(time.Minute)
++	if got := h.take(tableLogout); len(got) != 1 {
++		t.Fatalf("want one logout, got %q", got)
++	}
++}
++
++func TestOnlineCount(t *testing.T) {
++	h := newHarness(t, map[string]string{EnvZoneAreaID: "7|001", EnvChannels: "Guest, Apple"})
++	h.advance(59 * time.Second)
++	h.expect(tableOnline)
++	h.advance(time.Second)
++	h.expect(tableOnline, "onlinecnt|2026-12-18 20:01:00||1797595260|||7 001|0|0|0|0|0|")
++
++	h.sessions["s1"] = liveSession{"u1", map[string]string{varChannel: "Guest"}}
++	h.sessions["s2"] = liveSession{"u2", map[string]string{varChannel: "Apple"}}
++	h.sessions["s3"] = liveSession{"u3", map[string]string{varChannel: "Guest"}} // Never logged in: platform unknown.
++	h.login("u1")
++	p := loginProps("u2", "Bo")
++	p[PropPlatform] = "Android"
++	h.event(p)
++	h.lines = nil
++	h.advance(time.Minute)
++	h.expect(tableOnline,
++		"onlinecnt|2026-12-18 20:02:00|Apple|1797595320|||7 001|0|1|0|1|1|",
++		"onlinecnt|2026-12-18 20:02:00|Guest|1797595320|||7 001|1|0|0|2|2|")
++}
++
++func TestRegisterNumPlacement(t *testing.T) {
++	for _, tc := range []struct {
++		nodes string
++		count int64
++		want  []string // registernum per line.
++	}{
++		{"n1", -1, []string{"", ""}}, // Not counted yet: empty, not 0.
++		{"n1", 0, []string{"0", ""}},
++		{"n1", 42, []string{"42", ""}}, // Once per interval even with several channels.
++		{"*", 42, []string{"42", "42"}},
++	} {
++		h := newHarness(t, map[string]string{EnvRegisterNumNodes: tc.nodes, EnvChannels: "A,B"})
++		h.sessions["s1"] = liveSession{"u1", map[string]string{varChannel: "A"}}
++		h.sessions["s2"] = liveSession{"u2", map[string]string{varChannel: "B"}}
++		h.m.registerNum.Store(tc.count)
++		h.advance(time.Minute)
++		var got []string
++		for _, l := range h.take(tableOnline) {
++			got = append(got, l[strings.LastIndex(l, "|")+1:])
++		}
++		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
++			t.Errorf("%s %d: got %q, want %q", tc.nodes, tc.count, got, tc.want)
++		}
++	}
++}
++
++func TestRegisterNumKeepsPreviousValueOnError(t *testing.T) {
++	h := newHarness(t, nil)
++	var fail error
++	h.m.countRegistered = func(ctx context.Context) (int64, error) {
++		if _, ok := ctx.Deadline(); !ok {
++			t.Error("the count must have a timeout")
++		}
++		return 7, fail
++	}
++	fail = errors.New("timeout")
++	h.m.refreshRegisterNum(context.Background())
++	if n := h.m.registerNum.Load(); n != -1 {
++		t.Fatalf("got %d", n)
++	}
++	fail = nil
++	h.m.refreshRegisterNum(context.Background())
++	fail = errors.New("timeout")
++	h.m.refreshRegisterNum(context.Background())
++	if n := h.m.registerNum.Load(); n != 7 {
++		t.Fatalf("got %d", n)
++	}
++}
++
++// Only configured nodes count, and a count that hangs delays neither online lines nor shutdown.
++func TestRegisterNumNodeSelectionAndHang(t *testing.T) {
++	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer pc.Close()
++	for _, tc := range []struct {
++		nodes   string
++		counted bool
++	}{{"", false}, {"n2", false}, {"n2, n1", true}, {"*", true}} {
++		started := make(chan struct{}, 1)
++		released := make(chan struct{}, 1)
++		m, err := New(Options{Logger: testLogger{}, Node: "n1",
++			Env:           map[string]string{EnvUDPAddr: pc.LocalAddr().String(), EnvOnlineInterval: "1", EnvRegisterNumNodes: tc.nodes},
++			RangeSessions: func(func(string, map[string]string) bool) {},
++			Count:         func(string, map[string]string, int64) {},
++			CountRegistered: func(ctx context.Context) (int64, error) {
++				started <- struct{}{}
++				<-ctx.Done()
++				released <- struct{}{}
++				return 0, ctx.Err()
++			}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		buf := make([]byte, 2048)
++		_ = pc.SetReadDeadline(time.Now().Add(10 * time.Second))
++		n, _, err := pc.ReadFrom(buf)
++		if err != nil || !strings.HasSuffix(string(buf[:n]), "|0|0|") {
++			t.Fatalf("%q: want an online line without registernum, got %q %v", tc.nodes, buf[:n], err)
++		}
++		if (len(started) == 1) != tc.counted {
++			t.Fatalf("%q: counted=%v, want %v", tc.nodes, len(started) == 1, tc.counted)
++		}
++		m.Shutdown(context.Background())
++		if tc.counted {
++			select {
++			case <-released:
++			case <-time.After(5 * time.Second):
++				t.Fatal("shutdown must cancel a running count")
++			}
++		}
++	}
++}
++
++func TestOnlineCountAlignedToWallClock(t *testing.T) {
++	if got := nextBoundary(testStart.Add(17*time.Second), time.Minute); !got.Equal(testStart.Add(time.Minute)) {
++		t.Fatal(got)
++	}
++}
++
++func TestShutdownFlushesOnlineAndPending(t *testing.T) {
++	h := newHarness(t, nil)
++	h.connect("s1", "online")
++	h.login("online")
++	h.connect("s2", "pending")
++	h.login("pending")
++	h.disconnect("s2")
++	h.advance(time.Second)
++	h.now = h.now.Add(9 * time.Second)
++	h.lines = nil
++	h.m.Shutdown(context.Background())
++	got := strings.Join(h.take(tableLogout), "\n")
++	for _, want := range []string{"PlayerLogout|srv|2026-12-18 20:00:10|online|", "PlayerLogout|srv|2026-12-18 20:00:01|pending|"} {
++		if strings.Count(got, want) != 1 {
++			t.Fatalf("missing %q in %q", want, got)
++		}
++	}
++
++	// Sockets stay open until the process exits, so a login can still arrive.
++	h.login("late")
++	if len(h.lines) != 2 || !strings.HasPrefix(h.lines[0], tableLogin) || !strings.HasPrefix(h.lines[1], tableLogout) {
++		t.Fatalf("late login must be paired with a logout: %q", h.lines)
++	}
++}
++
++func TestShutdownIsBounded(t *testing.T) {
++	h := newHarness(t, nil)
++	for i := 0; i < 5*burstLines; i++ {
++		h.login("u" + strconv.Itoa(i))
++	}
++	h.lines = nil
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	h.m.Shutdown(ctx)
++	if n := len(h.take(tableLogout)); n == 0 || n >= 5*burstLines {
++		t.Fatalf("a cancelled shutdown must stop early, sent %d", n)
++	}
++}
++
++func TestShutdownBurst(t *testing.T) {
++	for _, tc := range []struct {
++		lines int
++		left  time.Duration
++		want  int
++	}{{0, 5 * time.Second, 20}, {2000, 5 * time.Second, 20}, {8000, 5 * time.Second, 20}, {40000, 5 * time.Second, 100}, {100, 0, 100}} {
++		if got := shutdownBurst(tc.lines, tc.left); got != tc.want {
++			t.Errorf("%d lines in %s: got %d, want %d", tc.lines, tc.left, got, tc.want)
++		}
++	}
++}
++
++// The server is told to stop while the loop is still pacing out a mass disconnect.
++func TestShutdownTakesOverInterruptedLogouts(t *testing.T) {
++	h := newHarness(t, nil)
++	for i := 0; i < 3*burstLines; i++ {
++		h.login("u" + strconv.Itoa(i))
++	}
++	h.advance(time.Second)
++	h.lines = nil
++	close(h.m.stopCh)
++	h.m.stopOnce.Do(func() {})
++	h.advance(time.Minute)
++	if n := len(h.lines); n == 0 || n >= 3*burstLines {
++		t.Fatalf("the loop must stop early, sent %d", n)
++	}
++	h.m.Shutdown(context.Background())
++	if n := len(h.take(tableLogout)); n != 3*burstLines {
++		t.Fatalf("got %d logouts, want %d", n, 3*burstLines)
++	}
++}
++
++func TestRedialAfterWriteError(t *testing.T) {
++	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer pc.Close()
++	h := newHarness(t, map[string]string{EnvUDPAddr: pc.LocalAddr().String()})
++	h.m.dial()
++	first := h.m.conn
++	_ = first.Close() // Every write on it fails from now on.
++	if err := h.m.writeUDP([]byte("x")); err == nil {
++		t.Fatal("want an error")
++	}
++	h.m.dial()
++	if h.m.conn != first {
++		t.Fatal("must wait for the backoff")
++	}
++	h.now = h.now.Add(redialBackoff)
++	h.m.dial()
++	if err := h.m.writeUDP([]byte("x")); err != nil || h.m.conn == first {
++		t.Fatalf("must have reconnected: %v", err)
++	}
++}
++
++func TestExternalEventsAreIgnored(t *testing.T) {
++	h := newHarness(t, nil)
++	h.m.OnEvent(context.Background(), nil, &api.Event{Name: EventName, External: true, Properties: loginProps("u1", "forged")})
++	h.m.OnEvent(context.Background(), nil, &api.Event{Name: "other", Properties: loginProps("u1", "x")})
++	if len(h.lines) != 0 || len(h.m.players) != 0 {
++		t.Fatalf("got %q", h.lines)
++	}
++}
++
++func TestSeparatorsInsideFields(t *testing.T) {
++	h := newHarness(t, nil)
++	h.event(loginProps("u1", "a|b")) // Would shift every later column.
++	if len(h.lines) != 0 || h.counts[metricRejected+"/"+tableLogin] != 1 {
++		t.Fatalf("got %q %v", h.lines, h.counts)
++	}
++	h.event(loginProps("u1", "a\r\nb"))
++	h.expect(tableLogin, "PlayerLogin|srv|2026-12-18 20:00:00|u1|a  b|1797595200")
++}
++
++func TestOtherLinesAndBadLogin(t *testing.T) {
++	h := newHarness(t, nil)
++	h.event(map[string]string{PropLine: "PlayerRegister|x|y"})
++	h.expect(tableRegister, "PlayerRegister|x|y")
++	h.event(map[string]string{})
++	h.event(map[string]string{PropLine: "a|b", PropCols: "x"})
++	if len(h.lines) != 0 {
++		t.Fatalf("got %q", h.lines)
++	}
++	for _, key := range []string{PropUserID, PropTimeCol, PropTimekeyCol} {
++		p := loginProps("u1", "Nina")
++		p[key] = "0"
++		if key == PropUserID {
++			p[key] = ""
++		}
++		h.event(p)
++		if got := h.take(tableLogin); len(got) != 1 || len(h.m.players) != 0 {
++			t.Fatalf("bad %s: login must still be sent, without tracking: %q", key, got)
++		}
++	}
++}
++
++func TestSendErrorsAreCounted(t *testing.T) {
++	h := newHarness(t, nil)
++	h.writeErr = errors.New("refused")
++	h.login("u1")
++	h.writeErr = nil
++	h.event(map[string]string{PropLine: "PlayerRegister|x"})
++	if h.counts[metricSendErrors+"/"+tableLogin] != 1 || h.counts[metricSent+"/"+tableRegister] != 1 || h.counts[metricSent+"/"+tableLogin] != 0 {
++		t.Fatalf("got %v", h.counts)
++	}
++}
++
++func TestUDPEndToEnd(t *testing.T) {
++	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer pc.Close()
++	m, err := New(Options{Logger: testLogger{}, Env: map[string]string{EnvUDPAddr: pc.LocalAddr().String()},
++		RangeSessions: func(fn func(string, map[string]string) bool) { fn("u1", nil) }, Count: func(string, map[string]string, int64) {}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	m.OnEvent(context.Background(), nil, &api.Event{Name: EventName, Properties: loginProps("u1", "Nina")})
++	m.Shutdown(context.Background())
++	buf := make([]byte, 2048)
++	seen := map[string]int{}
++	for seen[tableLogin] == 0 || seen[tableLogout] == 0 {
++		_ = pc.SetReadDeadline(time.Now().Add(5 * time.Second))
++		n, _, err := pc.ReadFrom(buf)
++		if err != nil {
++			t.Fatalf("seen %v: %v", seen, err)
++		}
++		seen[strings.SplitN(string(buf[:n]), "|", 2)[0]]++
++	}
++}
++
++// Random connects, disconnects, logins and ticks. Invariants: logins and logouts strictly alternate per player, the
++// online count equals the distinct players with a live session, and shutdown leaves nobody without a logout.
++func TestRandomizedInvariants(t *testing.T) {
++	for seed := int64(0); seed < 300; seed++ {
++		rng := rand.New(rand.NewSource(seed))
++		h := newHarness(t, nil)
++		open := map[string]bool{}
++		nextSession := 0
++		check := func() {
++			for _, l := range h.lines {
++				cols := strings.Split(l, "|")
++				switch cols[0] {
++				case tableLogin, tableLogout:
++					if open[cols[3]] == (cols[0] == tableLogin) {
++						t.Fatalf("seed %d: unpaired %q", seed, l)
++					}
++					open[cols[3]] = cols[0] == tableLogin
++				case tableOnline:
++					distinct := map[string]bool{}
++					for _, s := range h.sessions {
++						distinct[s.userID] = true
++					}
++					if cols[10] != strconv.Itoa(len(distinct)) {
++						t.Fatalf("seed %d: online %s, want %d", seed, cols[10], len(distinct))
++					}
++				}
++			}
++			h.lines = nil
++		}
++		for step := 0; step < 400; step++ {
++			user := fmt.Sprintf("u%d", rng.Intn(6))
++			switch rng.Intn(5) {
++			case 0:
++				nextSession++
++				h.connect(strconv.Itoa(nextSession), user)
++				h.login(user)
++			case 1:
++				h.login(user) // Late, duplicated, or without any session.
++			case 2:
++				for sid := range h.sessions {
++					h.disconnect(sid)
++					break
++				}
++			default:
++				h.advance(time.Duration(rng.Intn(40)) * time.Second)
++			}
++			check()
++		}
++		h.m.Shutdown(context.Background())
++		check()
++		for user, stillOpen := range open {
++			if stillOpen {
++				t.Fatalf("seed %d: %s has no logout", seed, user)
++			}
++		}
++	}
++}
++
++func TestConcurrentUse(t *testing.T) {
++	h := newHarness(t, nil)
++	var wg sync.WaitGroup
++	for w := 0; w < 8; w++ {
++		wg.Add(1)
++		go func(w int) {
++			defer wg.Done()
++			for i := 0; i < 200; i++ {
++				h.login(fmt.Sprintf("u%d", (w*31+i)%50))
++			}
++		}(w)
++	}
++	for i := 0; i < 50; i++ {
++		h.m.tick(testStart.Add(time.Duration(i) * time.Second))
++	}
++	h.m.Shutdown(context.Background())
++	wg.Wait()
++	balance := 0
++	for _, l := range h.lines {
++		if strings.HasPrefix(l, tableLogin+"|") {
++			balance++
++		} else if strings.HasPrefix(l, tableLogout+"|") {
++			balance--
++		}
++	}
++	if balance != 0 {
++		t.Fatalf("%d logins without a logout", balance)
++	}
++}
++
++// Ticks may overlap the stop signal more than once; each must keep what the previous one could not send.
++func TestShutdownKeepsLogoutsOfTwoInterruptedTicks(t *testing.T) {
++	h := newHarness(t, nil)
++	for i := 0; i < 3*burstLines; i++ {
++		h.login("a" + strconv.Itoa(i))
++	}
++	h.advance(time.Second)
++	for i := 0; i < 3*burstLines; i++ {
++		h.login("b" + strconv.Itoa(i))
++	}
++	h.advance(time.Second)
++	h.lines = nil
++	close(h.m.stopCh)
++	h.m.stopOnce.Do(func() {})
++	h.advance(59 * time.Second) // The window of the first group closes.
++	h.advance(time.Second)      // The window of the second group closes.
++	h.m.Shutdown(context.Background())
++	seen := map[string]int{}
++	for _, l := range h.take(tableLogout) {
++		seen[strings.Split(l, "|")[3]]++
++	}
++	if len(seen) != 6*burstLines {
++		t.Fatalf("got logouts of %d players, want %d", len(seen), 6*burstLines)
++	}
++	for user, n := range seen {
++		if n != 1 {
++			t.Fatalf("%s has %d logouts", user, n)
++		}
++	}
++}
++
++// Session variables are chosen by the client, so they must not be able to add lines or put text into them.
++func TestChannelsOutsideTheAllowListAreMerged(t *testing.T) {
++	for _, tc := range []struct{ allowed, want string }{
++		{"Guest,Apple", "=1,Apple=1,Guest=2,other=3000"},
++		{"", "=3004"}, // Nothing is known about any channel, so none is claimed.
++	} {
++		h := newHarness(t, map[string]string{EnvChannels: tc.allowed})
++		add := func(user, channel string) {
++			id := strconv.Itoa(len(h.sessions))
++			h.sessions[id] = liveSession{user, map[string]string{varChannel: channel}}
++		}
++		for i := 0; i < 3000; i++ {
++			add(fmt.Sprintf("x%d", i), fmt.Sprintf("%d%s", i, strings.Repeat("A", 100)))
++		}
++		add("none", "")
++		add("apple", "Apple")
++		add("guest", "Guest")
++		// Two sessions of one player: the known channel wins over an unknown or a missing one.
++		add("two", "Aaa")
++		add("two", "Guest")
++		add("two", "")
++		h.advance(time.Minute)
++		var got []string
++		for _, l := range h.take(tableOnline) {
++			cols := strings.Split(l, "|")
++			got = append(got, cols[2]+"="+cols[10])
++		}
++		if strings.Join(got, ",") != tc.want {
++			t.Errorf("%q: got %d lines %.200q, want %s", tc.allowed, len(got), got, tc.want)
++		}
++	}
++}
++
++// A receiver groups the lines of all nodes by time, so the time is the planned one, not that of the tick.
++func TestOnlineLineCarriesPlannedTime(t *testing.T) {
++	h := newHarness(t, nil)
++	line := func(at, timekey string) string { return "onlinecnt|" + at + "||" + timekey + "||||0|0|0|0|0|" }
++	h.advance(58 * time.Second)
++	h.advance(5 * time.Second)
++	h.expect(tableOnline, line("2026-12-18 20:01:00", "1797595260"))
++	// Minutes missed by a stalled loop are skipped, not made up with a count that was never taken.
++	h.advance(3*time.Minute + 10*time.Second)
++	h.expect(tableOnline, line("2026-12-18 20:04:00", "1797595440"))
++	h.advance(46 * time.Second)
++	h.expect(tableOnline)
++	h.advance(time.Second)
++	h.expect(tableOnline, line("2026-12-18 20:05:00", "1797595500"))
++}
++
++func TestOnlineLinesStopOnShutdown(t *testing.T) {
++	var channels []string
++	for i := 0; i < 5*burstLines; i++ {
++		channels = append(channels, "c"+strconv.Itoa(i))
++	}
++	h := newHarness(t, map[string]string{EnvChannels: strings.Join(channels, ",")})
++	for _, c := range channels {
++		h.sessions[c] = liveSession{"u" + c, map[string]string{varChannel: c}}
++	}
++	close(h.m.stopCh)
++	h.advance(time.Minute)
++	if n := len(h.take(tableOnline)); n == 0 || n >= len(channels) {
++		t.Fatalf("must stop early, sent %d", n)
++	}
++}
++
++func TestSendFailuresAreLoggedOncePerMinute(t *testing.T) {
++	h := newHarness(t, nil)
++	log := &recordingLogger{}
++	h.m.logger = log
++	fail := func(n int) {
++		h.writeErr = errors.New("refused")
++		for i := 0; i < n; i++ {
++			h.event(map[string]string{PropLine: "PlayerRegister|x"})
++		}
++		h.writeErr = nil
++	}
++	expect := func(want ...string) {
++		t.Helper()
++		if len(log.warn) != len(want) {
++			t.Fatalf("got %d warnings %.300q, want %d", len(log.warn), log.warn, len(want))
++		}
++		for i, w := range want {
++			if !strings.Contains(log.warn[i], w) {
++				t.Fatalf("got %q, want it to contain %q", log.warn[i], w)
++			}
++		}
++		log.warn = nil
++	}
++	fail(500)
++	expect(" 1 line")
++	h.advance(59 * time.Second)
++	expect()
++	h.advance(time.Second) // The rest is reported even though nothing fails any more.
++	expect(" 499 line")
++	h.advance(time.Hour)
++	expect()
++	fail(1)
++	expect(" 1 line")
++	fail(7)
++	h.m.Shutdown(context.Background())
++	expect(" 7 line")
++	if n := h.counts[metricSendErrors+"/"+tableRegister]; n != 508 {
++		t.Fatalf("every failure must be counted, got %d", n)
++	}
++}
++
++func TestSessionsWithoutUserAreNotCounted(t *testing.T) {
++	h := newHarness(t, nil)
++	h.connect("s1", "")
++	h.connect("s2", "00000000-0000-0000-0000-000000000000")
++	h.connect("s3", "u1")
++	h.advance(time.Minute)
++	if got := h.take(tableOnline); len(got) != 1 || !strings.HasSuffix(got[0], "|1|1|") {
++		t.Fatalf("got %q", got)
++	}
++}
++
++func TestStartupLogTellsWhoReportsRegisterNum(t *testing.T) {
++	for nodes, want := range map[string]string{"": "registernum off", "n2": "registernum off", "n1,n2": "registernum on one line", "*": "registernum on every line"} {
++		log := &recordingLogger{}
++		m, err := New(Options{Logger: log, Node: "n1", Env: map[string]string{EnvUDPAddr: "127.0.0.1:9", EnvRegisterNumNodes: nodes},
++			RangeSessions:   func(func(string, map[string]string) bool) {},
++			Count:           func(string, map[string]string, int64) {},
++			CountRegistered: func(context.Context) (int64, error) { return 1, nil }})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(log.info) != 1 || !strings.Contains(log.info[0], want) {
++			t.Errorf("%q: got %q, want it to contain %q", nodes, log.info, want)
++		}
++		m.Shutdown(context.Background())
++	}
++}
++
++// A refused port is reported by the write that follows the lost line, and that write sends nothing itself.
++func TestLineIsResentAfterRefusal(t *testing.T) {
++	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	addr := pc.LocalAddr().String()
++	_ = pc.Close()
++	h := newHarness(t, map[string]string{EnvUDPAddr: addr})
++	h.m.write = h.m.writeUDP
++	h.m.dial()
++	h.event(map[string]string{PropLine: "PlayerRegister|lost"})
++	time.Sleep(100 * time.Millisecond) // For the refusal to arrive.
++	if pc, err = net.ListenPacket("udp", addr); err != nil {
++		t.Fatal(err)
++	}
++	defer pc.Close()
++	h.event(map[string]string{PropLine: "PlayerRegister|first"})
++	buf := make([]byte, 100)
++	_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
++	n, _, err := pc.ReadFrom(buf)
++	if err != nil || string(buf[:n]) != "PlayerRegister|first" {
++		t.Fatalf("got %q %v", buf[:n], err)
++	}
++	// Both lines were handed to the network, and one of them is known to be lost.
++	if h.counts[metricSent+"/"+tableRegister] != 2 || h.counts[metricSendErrors+"/unknown"] != 1 || h.counts[metricSendErrors+"/"+tableRegister] != 0 {
++		t.Fatalf("got %v", h.counts)
++	}
++}
+diff --git a/main.go b/main.go
+index 139ab71bd..ba00b5134 100644
+--- a/main.go
++++ b/main.go
+@@ -265,6 +265,9 @@ func main() {
+ 
+ 	server.HandleShutdown(ctx, logger, matchRegistry, config.GetShutdownGraceSec(), runtime.Shutdown(), c)
+ 
++	// Before anything is torn down: online players are read from the live sessions, and lines are counted in metrics.
++	runtime.FlushEvents()
++
+ 	// Signal cancellation to the global runtime context.
+ 	ctxCancelFn()
+ 
+diff --git a/server/api.go b/server/api.go
+index d02ae363b..664a3a634 100644
+--- a/server/api.go
++++ b/server/api.go
+@@ -717,7 +717,9 @@ func decompressHandler(logger *zap.Logger, h http.Handler) http.HandlerFunc {
+ func extractClientAddressFromContext(logger *zap.Logger, config Config, ctx context.Context) (string, string) {
+ 	var candidateAddresses []string
+ 	md, _ := metadata.FromIncomingContext(ctx)
+-	if ips := md.Get("x-forwarded-for"); len(ips) > 0 {
++	if config.GetSocket().IgnoreForwardedFor {
++		candidateAddresses = connectionAddressFromContext(config, md, ctx)
++	} else if ips := md.Get("x-forwarded-for"); len(ips) > 0 {
+ 		// Look for gRPC-Gateway / LB header.
+ 		candidateAddresses = strings.Split(ips[0], ",")
+ 		// Handle grpc-gateway loopback peer
+@@ -738,9 +740,46 @@ func extractClientAddressFromContext(logger *zap.Logger, config Config, ctx cont
+ 	return extractClientAddress(logger, config, candidateAddresses, ctx, "context")
+ }
+ 
++// connectionAddressFromContext returns only the connection source of a gRPC call, ignoring any client-set
++// X-Forwarded-For. Calls arriving through the embedded grpc-gateway come from the address the gateway dials:
++// loopback by default, or socket.address when that is set. For those the gateway has appended the real HTTP
++// RemoteAddr as the last x-forwarded-for entry (after any value the client sent, including values injected with a
++// Grpc-Metadata- header), so the last entry of the last value is the connection source.
++func connectionAddressFromContext(config Config, md metadata.MD, ctx context.Context) []string {
++	peerInfo, ok := peer.FromContext(ctx)
++	if !ok {
++		return nil
++	}
++	if host, _, err := net.SplitHostPort(peerInfo.Addr.String()); err == nil && isGatewayPeer(config, net.ParseIP(host)) {
++		if values := md.Get("x-forwarded-for"); len(values) > 0 {
++			entries := strings.Split(values[len(values)-1], ",")
++			if last := strings.TrimSpace(entries[len(entries)-1]); last != "" {
++				return []string{last}
++			}
++		}
++	}
++	return []string{peerInfo.Addr.String()}
++}
++
++// isGatewayPeer reports whether a gRPC peer address is where the embedded grpc-gateway dials from: loopback when
++// socket.address is empty (the gateway dials 127.0.0.1), or socket.address itself when it is set to an IP.
++func isGatewayPeer(config Config, ip net.IP) bool {
++	if ip == nil {
++		return false
++	}
++	if ip.IsLoopback() {
++		return true
++	}
++	address := net.ParseIP(config.GetSocket().Address)
++	return address != nil && !address.IsUnspecified() && address.Equal(ip)
++}
++
+ func extractClientAddressFromRequest(logger *zap.Logger, config Config, r *http.Request) (string, string) {
+ 	var candidateAddresses []string
+-	if ips := r.Header.Get("x-forwarded-for"); len(ips) > 0 {
++	if config.GetSocket().IgnoreForwardedFor {
++		// Only the connection source; the client controls X-Forwarded-For.
++		candidateAddresses = []string{r.RemoteAddr}
++	} else if ips := r.Header.Get("x-forwarded-for"); len(ips) > 0 {
+ 		// Look for a LB header.
+ 		candidateAddresses = strings.Split(ips, ",")
+ 	} else {
+diff --git a/server/api_client_address_test.go b/server/api_client_address_test.go
+new file mode 100644
+index 000000000..653a34376
+--- /dev/null
++++ b/server/api_client_address_test.go
+@@ -0,0 +1,263 @@
++package server
++
++import (
++	"context"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	grpcgw "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
++	"go.uber.org/zap"
++	"go.uber.org/zap/zaptest/observer"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/credentials/insecure"
++	healthpb "google.golang.org/grpc/health/grpc_health_v1"
++	"google.golang.org/grpc/metadata"
++	"google.golang.org/grpc/peer"
++)
++
++// socket.ignore_forwarded_for: with it on, the client IP is the connection source on every path (HTTP, WebSocket
++// upgrade, gRPC and gRPC through the embedded gateway); a client-set X-Forwarded-For is never used. With it off,
++// behaviour is unchanged (the header is trusted).
++
++func clientAddressTestConfig(ignore bool) Config {
++	c := NewConfig(zap.NewNop())
++	c.GetSocket().IgnoreForwardedFor = ignore
++	return c
++}
++
++func httpRequestFrom(remote string, xff ...string) *http.Request {
++	r := httptest.NewRequest(http.MethodPost, "/v2/rpc/x", nil)
++	r.RemoteAddr = remote
++	for _, v := range xff {
++		r.Header.Add("X-Forwarded-For", v)
++	}
++	return r
++}
++
++func TestExtractClientAddressFromRequest(t *testing.T) {
++	cases := []struct {
++		name   string
++		ignore bool
++		remote string
++		xff    []string
++		wantIP string
++	}{
++		{"off, no header: connection source", false, "203.0.113.7:51000", nil, "203.0.113.7"},
++		{"off, client sets header: header wins (current behaviour, spoofable)", false, "203.0.113.7:51000", []string{"1.2.3.4"}, "1.2.3.4"},
++		{"on, no header: connection source", true, "203.0.113.7:51000", nil, "203.0.113.7"},
++		{"on, client sets header: ignored", true, "203.0.113.7:51000", []string{"1.2.3.4"}, "203.0.113.7"},
++		{"on, client sets several headers / entries: ignored", true, "203.0.113.7:51000", []string{"1.2.3.4, 5.6.7.8", "9.9.9.9"}, "203.0.113.7"},
++		{"on, IPv6 connection source", true, "[2001:db8::7]:51000", []string{"1.2.3.4"}, "2001:db8::7"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			ip, _ := extractClientAddressFromRequest(zap.NewNop(), clientAddressTestConfig(tc.ignore), httpRequestFrom(tc.remote, tc.xff...))
++			if ip != tc.wantIP {
++				t.Fatalf("got %q, want %q", ip, tc.wantIP)
++			}
++		})
++	}
++}
++
++func grpcContext(peerAddr string, md metadata.MD) context.Context {
++	addr, err := net.ResolveTCPAddr("tcp", peerAddr)
++	if err != nil {
++		panic(err)
++	}
++	ctx := peer.NewContext(context.Background(), &peer.Peer{Addr: addr})
++	if md != nil {
++		ctx = metadata.NewIncomingContext(ctx, md)
++	}
++	return ctx
++}
++
++// gatewayContext builds the incoming context the gRPC handler sees for an HTTP request that went through the embedded
++// grpc-gateway: metadata produced by the vendored gateway itself (AnnotateContext), arriving from the loopback peer the
++// gateway dials (api.go: 127.0.0.1:<port-1>).
++func gatewayContext(t *testing.T, r *http.Request) context.Context {
++	return gatewayContextFrom(t, r, "127.0.0.1:41234")
++}
++
++// gatewayMetadata is what the vendored gateway sends to the gRPC server for this HTTP request.
++func gatewayMetadata(t *testing.T, r *http.Request) metadata.MD {
++	t.Helper()
++	ctx, err := grpcgw.AnnotateContext(context.Background(), grpcgw.NewServeMux(), r, "/nakama.api.Nakama/AuthenticateDevice")
++	if err != nil {
++		t.Fatal(err)
++	}
++	md, _ := metadata.FromOutgoingContext(ctx)
++	return md
++}
++
++func gatewayContextFrom(t *testing.T, r *http.Request, gatewayPeer string) context.Context {
++	t.Helper()
++	return grpcContext(gatewayPeer, gatewayMetadata(t, r))
++}
++
++func TestExtractClientAddressFromContext(t *testing.T) {
++	spoofedGateway := httpRequestFrom("203.0.113.7:51000", "1.2.3.4")
++	// A client can also try to inject metadata directly with a Grpc-Metadata- header.
++	injectedGateway := httpRequestFrom("203.0.113.7:51000", "1.2.3.4")
++	injectedGateway.Header.Set("Grpc-Metadata-X-Forwarded-For", "9.9.9.9")
++	behindL7 := httpRequestFrom("198.51.100.20:40000", "203.0.113.7") // L7 proxy appended the real client
++
++	cases := []struct {
++		name   string
++		ignore bool
++		ctx    func(t *testing.T) context.Context
++		wantIP string
++	}{
++		{"gRPC direct, off, no metadata: peer", false, func(*testing.T) context.Context { return grpcContext("203.0.113.7:51000", nil) }, "203.0.113.7"},
++		{"gRPC direct, off, client metadata: metadata wins (current behaviour)", false, func(*testing.T) context.Context {
++			return grpcContext("203.0.113.7:51000", metadata.Pairs("x-forwarded-for", "1.2.3.4"))
++		}, "1.2.3.4"},
++		{"gRPC direct, on, client metadata: peer", true, func(*testing.T) context.Context {
++			return grpcContext("203.0.113.7:51000", metadata.Pairs("x-forwarded-for", "1.2.3.4"))
++		}, "203.0.113.7"},
++		{"gateway, off, no header: real RemoteAddr", false, func(t *testing.T) context.Context {
++			return gatewayContext(t, httpRequestFrom("203.0.113.7:51000"))
++		}, "203.0.113.7"},
++		{"gateway, off, client header: header wins (current behaviour, spoofable)", false, func(t *testing.T) context.Context {
++			return gatewayContext(t, spoofedGateway)
++		}, "1.2.3.4"},
++		{"gateway, on, no header: real RemoteAddr, not 127.0.0.1", true, func(t *testing.T) context.Context {
++			return gatewayContext(t, httpRequestFrom("203.0.113.7:51000"))
++		}, "203.0.113.7"},
++		{"gateway, on, client header: ignored", true, func(t *testing.T) context.Context {
++			return gatewayContext(t, spoofedGateway)
++		}, "203.0.113.7"},
++		{"gateway, on, client header and Grpc-Metadata injection: ignored", true, func(t *testing.T) context.Context {
++			return gatewayContext(t, injectedGateway)
++		}, "203.0.113.7"},
++		{"gateway, on, behind an L7 proxy: the proxy (why this must stay off behind L7)", true, func(t *testing.T) context.Context {
++			return gatewayContext(t, behindL7)
++		}, "198.51.100.20"},
++		{"gateway, on, IPv6 RemoteAddr", true, func(t *testing.T) context.Context {
++			return gatewayContext(t, httpRequestFrom("[2001:db8::7]:51000", "1.2.3.4"))
++		}, "2001:db8::7"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			ip, _ := extractClientAddressFromContext(zap.NewNop(), clientAddressTestConfig(tc.ignore), tc.ctx(t))
++			if ip != tc.wantIP {
++				t.Fatalf("got %q, want %q", ip, tc.wantIP)
++			}
++		})
++	}
++}
++
++func TestIgnoreForwardedForDefaultOff(t *testing.T) {
++	if NewConfig(zap.NewNop()).GetSocket().IgnoreForwardedFor {
++		t.Fatal("socket.ignore_forwarded_for must default to false")
++	}
++}
++
++// With socket.address set to an IP the gateway dials that address, so its calls arrive from it instead of loopback.
++func TestExtractClientAddressFromContextSocketAddress(t *testing.T) {
++	withAddress := func(address string) Config {
++		c := clientAddressTestConfig(true)
++		c.GetSocket().Address = address
++		return c
++	}
++	spoofed := func() *http.Request { return httpRequestFrom("203.0.113.7:51000", "1.2.3.4") }
++	cases := []struct {
++		name   string
++		config Config
++		ctx    func(t *testing.T) context.Context
++		wantIP string
++	}{
++		{"address 10.0.0.5, gateway call from 10.0.0.5: real RemoteAddr, not the node IP", withAddress("10.0.0.5"), func(t *testing.T) context.Context {
++			return gatewayContextFrom(t, spoofed(), "10.0.0.5:41234")
++		}, "203.0.113.7"},
++		{"address 10.0.0.5, gRPC direct from another host with metadata: peer", withAddress("10.0.0.5"), func(*testing.T) context.Context {
++			return grpcContext("10.0.0.9:51000", metadata.Pairs("x-forwarded-for", "1.2.3.4"))
++		}, "10.0.0.9"},
++		{"address 0.0.0.0 (gateway dials loopback): other peers are not the gateway", withAddress("0.0.0.0"), func(*testing.T) context.Context {
++			return grpcContext("10.0.0.5:51000", metadata.Pairs("x-forwarded-for", "1.2.3.4"))
++		}, "10.0.0.5"},
++		{"address 2001:db8::5, gateway call from it", withAddress("2001:db8::5"), func(t *testing.T) context.Context {
++			return gatewayContextFrom(t, spoofed(), "[2001:db8::5]:41234")
++		}, "203.0.113.7"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			ip, _ := extractClientAddressFromContext(zap.NewNop(), tc.config, tc.ctx(t))
++			if ip != tc.wantIP {
++				t.Fatalf("got %q, want %q", ip, tc.wantIP)
++			}
++		})
++	}
++}
++
++func TestIgnoreForwardedForWarnsOnHostNameAddress(t *testing.T) {
++	for _, tc := range []struct {
++		address string
++		warn    bool
++	}{{"", false}, {"10.0.0.5", false}, {"game-node-1.internal", true}} {
++		core, logs := observer.New(zap.WarnLevel)
++		c := clientAddressTestConfig(true)
++		c.GetSocket().Address = tc.address
++		warnings := ValidateConfig(zap.New(core), c)
++		_, inMap := warnings["socket.address"]
++		logged := logs.FilterField(zap.String("socket.address", tc.address)).Len() > 0
++		if inMap != tc.warn || logged != tc.warn {
++			t.Fatalf("address %q: warning in map %v, logged %v, want %v", tc.address, inMap, logged, tc.warn)
++		}
++	}
++}
++
++type clientAddressHealthServer struct {
++	healthpb.UnimplementedHealthServer
++}
++
++func (clientAddressHealthServer) Check(context.Context, *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
++	return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
++}
++
++// Over a real gRPC connection (HTTP/2 framing, grpc-go metadata handling) the gateway's own x-forwarded-for value still
++// arrives last, after the client's header and a Grpc-Metadata- injection. Guards against a grpc-go upgrade reordering
++// multi-valued metadata.
++func TestExtractClientAddressOverRealGrpcTransport(t *testing.T) {
++	lis, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfgOn, cfgOff := clientAddressTestConfig(true), clientAddressTestConfig(false)
++	type result struct{ on, off string }
++	results := make(chan result, 1)
++	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
++		on, _ := extractClientAddressFromContext(zap.NewNop(), cfgOn, ctx)
++		off, _ := extractClientAddressFromContext(zap.NewNop(), cfgOff, ctx)
++		results <- result{on, off}
++		return handler(ctx, req)
++	}))
++	healthpb.RegisterHealthServer(server, clientAddressHealthServer{})
++	go func() { _ = server.Serve(lis) }()
++	defer server.Stop()
++
++	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++
++	r := httpRequestFrom("203.0.113.7:51000", "1.2.3.4", "8.8.8.8, 7.7.7.7")
++	r.Header.Set("Grpc-Metadata-X-Forwarded-For", "9.9.9.9")
++	md := gatewayMetadata(t, r)
++	for i := 0; i < 20; i++ {
++		ctx := metadata.NewOutgoingContext(context.Background(), md)
++		if _, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{}); err != nil {
++			t.Fatal(err)
++		}
++		got := <-results
++		if got.on != "203.0.113.7" {
++			t.Fatalf("on: got %q, want the real RemoteAddr 203.0.113.7", got.on)
++		}
++		if got.off != "9.9.9.9" {
++			// Documents the current behaviour with the switch off: the first value (here an injected one) is trusted.
++			t.Fatalf("off: got %q, want 9.9.9.9 (unchanged behaviour)", got.off)
++		}
++	}
++}
+diff --git a/server/config.go b/server/config.go
+index 81d1f9a95..f3de14ac5 100644
+--- a/server/config.go
++++ b/server/config.go
+@@ -18,6 +18,7 @@ import (
+ 	"crypto/tls"
+ 	"flag"
+ 	"fmt"
++	"net"
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
+@@ -340,6 +341,19 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
+ 		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "console.signing_key"))
+ 		configWarnings["console.signing_key"] = "Insecure default parameter value, change this for production!"
+ 	}
++	if c.GetSocket().IgnoreForwardedFor {
++		logger.Info("Client IP is taken from the connection source, X-Forwarded-For is ignored", zap.Bool("socket.ignore_forwarded_for", true))
++		if address := c.GetSocket().Address; address != "" && net.ParseIP(address) == nil {
++			// The gateway dials socket.address; with a host name its peer cannot be recognised and every request through
++			// the gateway (login, /v2/any, /v2/event) would get this node's own IP.
++			logger.Warn("WARNING: socket.address should be empty or an IP address when socket.ignore_forwarded_for is true, requests through the gateway will get this node's IP", zap.String("socket.address", address))
++			configWarnings["socket.address"] = "Should be empty or an IP address when socket.ignore_forwarded_for is true"
++		}
++		if c.GetSocket().ProxyCount != 1 {
++			logger.Warn("WARNING: socket.proxy_count has no effect when socket.ignore_forwarded_for is true", zap.Int("socket.proxy_count", c.GetSocket().ProxyCount))
++			configWarnings["socket.proxy_count"] = "Has no effect when socket.ignore_forwarded_for is true"
++		}
++	}
+ 	if c.GetSocket().ServerKey == "defaultkey" {
+ 		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "socket.server_key"))
+ 		configWarnings["socket.server_key"] = "Insecure default parameter value, change this for production!"
+@@ -845,6 +859,7 @@ type SocketConfig struct {
+ 	SSLPrivateKey        string            `yaml:"ssl_private_key" json:"ssl_private_key" usage:"Path to private key file if you want the server to use SSL directly. Must also supply ssl_certificate. NOT recommended for production use."`
+ 	ResponseHeaders      []string          `yaml:"response_headers" json:"response_headers" usage:"Additional headers to send to clients with every response. Values here are only used if the response would not otherwise contain a value for the specified headers."`
+ 	ProxyCount           int               `yaml:"proxy_count" json:"proxy_count" usage:"Number of proxies (such as load balancers) configured in front of the server. Default 1."`
++	IgnoreForwardedFor   bool              `yaml:"ignore_forwarded_for" json:"ignore_forwarded_for" usage:"Take the client IP from the connection source only and ignore X-Forwarded-For, so clients cannot set their own IP. Only enable behind a layer 4 load balancer that keeps the client source address; behind a layer 7 proxy every client would get the proxy's IP. proxy_count is ignored when enabled. socket.address, if set, must be an IP address. Default false."`
+ 	Headers              map[string]string `yaml:"-" json:"-"` // Created by parsing ResponseHeaders above, not set from input args directly.
+ 	CertPEMBlock         []byte            `yaml:"-" json:"-"` // Created by fully reading the file contents of SSLCertificate, not set from input args directly.
+ 	KeyPEMBlock          []byte            `yaml:"-" json:"-"` // Created by fully reading the file contents of SSLPrivateKey, not set from input args directly.
+@@ -925,6 +940,7 @@ func NewSocketConfig() *SocketConfig {
+ 		SSLCertificate:       "",
+ 		SSLPrivateKey:        "",
+ 		ProxyCount:           1,
++		IgnoreForwardedFor:   false,
+ 	}
+ }
+ 
+diff --git a/server/flowlog_registered.go b/server/flowlog_registered.go
+new file mode 100644
+index 000000000..f0fb8ebef
+--- /dev/null
++++ b/server/flowlog_registered.go
+@@ -0,0 +1,16 @@
++package server
++
++import (
++	"context"
++	"database/sql"
++)
++
++// countRegisteredPlayers 是流水 onlinecnt.registernum（总注册数）的来源：数建完号的玩家，只登录没建号的不算。
++// 条件与后端 nkmta-backend src/metrics/register-metrics.ts 的 COUNT_SQL 一致，两处要一起改；
++// 注册行（PlayerRegister）也在同一时刻发，三个数才对得上。
++// 不用后端已算好的数：它靠本节点玩家的心跳触发刷新，没人在线的节点会一直报旧数，且查询没有超时。
++func countRegisteredPlayers(ctx context.Context, db *sql.DB) (int64, error) {
++	var n int64
++	err := db.QueryRowContext(ctx, "SELECT count(*) FROM storage WHERE collection = 'ModelProperty' AND key = 'Initialized'").Scan(&n)
++	return n, err
++}
+diff --git a/server/flowlog_registered_test.go b/server/flowlog_registered_test.go
+new file mode 100644
+index 000000000..aac5804c8
+--- /dev/null
++++ b/server/flowlog_registered_test.go
+@@ -0,0 +1,48 @@
++package server
++
++import (
++	"context"
++	"testing"
++
++	"github.com/gofrs/uuid/v5"
++	"github.com/stretchr/testify/require"
++)
++
++// 总注册数只数建完号的玩家，和注册行（PlayerRegister）、后端的注册数指标同一口径；只登录没建号的不算。
++func TestCountRegisteredPlayers(t *testing.T) {
++	db := NewDB(t)
++	defer db.Close()
++	ctx := context.Background()
++
++	before, err := countRegisteredPlayers(ctx, db)
++	require.NoError(t, err)
++
++	newUser := func() uuid.UUID {
++		id := uuid.Must(uuid.NewV4())
++		_, err := db.ExecContext(ctx, "INSERT INTO users (id, username) VALUES ($1, $2)", id, id.String())
++		require.NoError(t, err)
++		t.Cleanup(func() {
++			_, _ = db.Exec("DELETE FROM storage WHERE user_id = $1", id)
++			_, _ = db.Exec("DELETE FROM users WHERE id = $1", id)
++		})
++		return id
++	}
++	put := func(id uuid.UUID, collection, key string) {
++		_, err := db.ExecContext(ctx, "INSERT INTO storage (collection, key, user_id, value, version) VALUES ($1, $2, $3, '{\"value\":1}', 'v')", collection, key, id)
++		require.NoError(t, err)
++	}
++
++	newUser() // 只登录、没建号
++	unfinished := newUser()
++	put(unfinished, "ModelProperty", "GuildCurrent") // 有别的存档，没建完号
++	put(unfinished, "Other", "Initialized")
++	for i := 0; i < 2; i++ {
++		created := newUser()
++		put(created, "ModelProperty", "Initialized")
++		put(created, "ModelProperty", "GuildCurrent")
++	}
++
++	after, err := countRegisteredPlayers(ctx, db)
++	require.NoError(t, err)
++	require.Equal(t, before+2, after)
++}
+diff --git a/server/runtime.go b/server/runtime.go
+index fcf4887e6..985606585 100644
+--- a/server/runtime.go
++++ b/server/runtime.go
+@@ -351,6 +351,7 @@ type RuntimeEventFunctions struct {
+ 	sessionEndFunction   RuntimeEventSessionEndFunction
+ 	eventFunction        RuntimeEventCustomFunction
+ 	eventPeerFunction    RuntimeEventPeerFunction
++	flushFunction        func()
+ }
+ 
+ type moduleInfo struct {
+@@ -3692,6 +3693,13 @@ func (r *Runtime) EventSessionEnd() RuntimeEventSessionEndFunction {
+ 	return r.eventFunctions.sessionEndFunction
+ }
+ 
++// FlushEvents gives built-in event consumers a bounded amount of time to finish before the server exits.
++func (r *Runtime) FlushEvents() {
++	if fn := r.eventFunctions.flushFunction; fn != nil {
++		fn()
++	}
++}
++
+ func (r *Runtime) EventPeer() RuntimeEventPeerFunction {
+ 	return r.eventFunctions.eventPeerFunction
+ }
+diff --git a/server/runtime_event.go b/server/runtime_event.go
+index f173c5158..742f760c9 100644
+--- a/server/runtime_event.go
++++ b/server/runtime_event.go
+@@ -16,7 +16,9 @@ package server
+ 
+ import (
+ 	"context"
++	"time"
+ 
++	"go.uber.org/atomic"
+ 	"go.uber.org/zap"
+ )
+ 
+@@ -24,7 +26,8 @@ type RuntimeEventQueue struct {
+ 	logger  *zap.Logger
+ 	metrics Metrics
+ 
+-	ch chan func()
++	ch      chan func()
++	pending *atomic.Int64 // Queued or currently executing.
+ 
+ 	ctx         context.Context
+ 	ctxCancelFn context.CancelFunc
+@@ -35,7 +38,8 @@ func NewRuntimeEventQueue(logger *zap.Logger, config Config, metrics Metrics) *R
+ 		logger:  logger,
+ 		metrics: metrics,
+ 
+-		ch: make(chan func(), config.GetRuntime().EventQueueSize),
++		ch:      make(chan func(), config.GetRuntime().EventQueueSize),
++		pending: atomic.NewInt64(0),
+ 	}
+ 	b.ctx, b.ctxCancelFn = context.WithCancel(context.Background())
+ 
+@@ -48,6 +52,7 @@ func NewRuntimeEventQueue(logger *zap.Logger, config Config, metrics Metrics) *R
+ 					return
+ 				case fn := <-b.ch:
+ 					fn()
++					b.pending.Dec()
+ 				}
+ 			}
+ 		}()
+@@ -57,16 +62,31 @@ func NewRuntimeEventQueue(logger *zap.Logger, config Config, metrics Metrics) *R
+ }
+ 
+ func (b *RuntimeEventQueue) Queue(fn func()) {
++	b.pending.Inc()
+ 	select {
+ 	case b.ch <- fn:
+ 		// Event queued successfully.
+ 	default:
++		b.pending.Dec()
+ 		// Event queue is full, drop it to avoid blocking the caller.
+ 		b.metrics.CountDroppedEvents(1)
+ 		b.logger.Warn("Runtime event queue full, events may be lost")
+ 	}
+ }
+ 
++// Drain waits until every event queued so far has been executed, or ctx is done. The queue stays usable.
++func (b *RuntimeEventQueue) Drain(ctx context.Context) {
++	ticker := time.NewTicker(5 * time.Millisecond)
++	defer ticker.Stop()
++	for b.pending.Load() > 0 {
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++		}
++	}
++}
++
+ func (b *RuntimeEventQueue) Stop() {
+ 	b.ctxCancelFn()
+ }
+diff --git a/server/runtime_event_test.go b/server/runtime_event_test.go
+new file mode 100644
+index 000000000..666c8a645
+--- /dev/null
++++ b/server/runtime_event_test.go
+@@ -0,0 +1,32 @@
++package server
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"go.uber.org/atomic"
++)
++
++func TestRuntimeEventQueueDrain(t *testing.T) {
++	cfg := NewConfig(logger)
++	cfg.Runtime.EventQueueWorkers = 2
++	q := NewRuntimeEventQueue(logger, cfg, metrics)
++	defer q.Stop()
++
++	done := atomic.NewInt32(0)
++	for i := 0; i < 20; i++ {
++		q.Queue(func() { time.Sleep(time.Millisecond); done.Inc() })
++	}
++	q.Drain(context.Background())
++	if done.Load() != 20 {
++		t.Fatalf("drained after %d of 20 events", done.Load())
++	}
++
++	release := make(chan struct{})
++	q.Queue(func() { <-release })
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
++	defer cancel()
++	q.Drain(ctx) // Must return although an event is still running.
++	close(release)
++}
+diff --git a/server/runtime_go.go b/server/runtime_go.go
+index b8ebb7ff7..c98dff900 100644
+--- a/server/runtime_go.go
++++ b/server/runtime_go.go
+@@ -28,6 +28,7 @@ import (
+ 	"github.com/doublemo/nakama-common/api"
+ 	"github.com/doublemo/nakama-common/rtapi"
+ 	"github.com/doublemo/nakama-common/runtime"
++	"github.com/doublemo/nakama-plus/v3/flowlog"
+ 	"github.com/doublemo/nakama-plus/v3/social"
+ 	"github.com/gofrs/uuid/v5"
+ 	"go.uber.org/atomic"
+@@ -3798,6 +3799,31 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
+ 
+ 	startupLogger.Info("Initialising Go runtime provider", zap.String("path", rootPath))
+ 
++	// Built into the binary rather than loaded as a plugin, so it can never mismatch the server build.
++	flowlogModule, err := flowlog.New(flowlog.Options{
++		Logger: runtimeLogger,
++		Env:    env,
++		Node:   node,
++		RangeSessions: func(fn func(userID string, vars map[string]string) bool) {
++			sessionRegistry.Range(func(session Session) bool {
++				return fn(session.UserID().String(), session.Vars())
++			})
++		},
++		Count: metrics.CustomCounter,
++		CountRegistered: func(ctx context.Context) (int64, error) {
++			return countRegisteredPlayers(ctx, db)
++		},
++	})
++	if err != nil {
++		startupLogger.Fatal("Invalid flowlog configuration", zap.Error(err))
++		return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
++	}
++	if flowlogModule != nil {
++		if err := initializer.RegisterEvent(flowlogModule.OnEvent); err != nil {
++			return nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, err
++		}
++	}
++
+ 	modulePaths := make([]string, 0)
+ 	for _, path := range paths {
+ 		// Skip everything except shared object files.
+@@ -3823,6 +3849,17 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
+ 	startupLogger.Info("Go runtime modules loaded")
+ 
+ 	events := &RuntimeEventFunctions{}
++	if flowlogModule != nil {
++		events.flushFunction = func() {
++			ctx, cancelFn := context.WithTimeout(context.Background(), flowlogModule.ShutdownTimeout())
++			defer cancelFn()
++			// Lines already handed over by runtime code may still be queued. Leave half of the time for the logouts.
++			drainCtx, drainCancelFn := context.WithTimeout(ctx, flowlogModule.ShutdownTimeout()/2)
++			defer drainCancelFn()
++			eventQueue.Drain(drainCtx)
++			flowlogModule.Shutdown(ctx)
++		}
++	}
+ 	if len(initializer.eventFunctions) > 0 {
+ 		events.eventFunction = func(ctx context.Context, evt *api.Event) {
+ 			eventQueue.Queue(func() {
