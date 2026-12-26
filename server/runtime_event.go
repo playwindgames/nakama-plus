@@ -16,7 +16,9 @@ package server
 
 import (
 	"context"
+	"time"
 
+	"go.uber.org/atomic"
 	"go.uber.org/zap"
 )
 
@@ -24,7 +26,8 @@ type RuntimeEventQueue struct {
 	logger  *zap.Logger
 	metrics Metrics
 
-	ch chan func()
+	ch      chan func()
+	pending *atomic.Int64 // Queued or currently executing.
 
 	ctx         context.Context
 	ctxCancelFn context.CancelFunc
@@ -35,7 +38,8 @@ func NewRuntimeEventQueue(logger *zap.Logger, config Config, metrics Metrics) *R
 		logger:  logger,
 		metrics: metrics,
 
-		ch: make(chan func(), config.GetRuntime().EventQueueSize),
+		ch:      make(chan func(), config.GetRuntime().EventQueueSize),
+		pending: atomic.NewInt64(0),
 	}
 	b.ctx, b.ctxCancelFn = context.WithCancel(context.Background())
 
@@ -48,6 +52,7 @@ func NewRuntimeEventQueue(logger *zap.Logger, config Config, metrics Metrics) *R
 					return
 				case fn := <-b.ch:
 					fn()
+					b.pending.Dec()
 				}
 			}
 		}()
@@ -57,13 +62,28 @@ func NewRuntimeEventQueue(logger *zap.Logger, config Config, metrics Metrics) *R
 }
 
 func (b *RuntimeEventQueue) Queue(fn func()) {
+	b.pending.Inc()
 	select {
 	case b.ch <- fn:
 		// Event queued successfully.
 	default:
+		b.pending.Dec()
 		// Event queue is full, drop it to avoid blocking the caller.
 		b.metrics.CountDroppedEvents(1)
 		b.logger.Warn("Runtime event queue full, events may be lost")
+	}
+}
+
+// Drain waits until every event queued so far has been executed, or ctx is done. The queue stays usable.
+func (b *RuntimeEventQueue) Drain(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for b.pending.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
