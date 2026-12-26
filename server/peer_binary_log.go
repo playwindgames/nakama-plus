@@ -75,11 +75,16 @@ func (s *LocalPeer) handleBinaryLog(v *pb.BinaryLog) {
 
 	if lastVersion := s.binaryLog.GetVersionByNode(v.Node); lastVersion >= v.Version {
 		s.logger.Debug("Skip log", append(logFields, zap.Int64("lastVersion", lastVersion))...)
-		// playwind L15：乱序到达的旧日志被跳过（U1 第二步未做，靠 L11 全量同步补回）；计数 + 每分钟最多一条 Warn，供线上观测频率
+		switch v.Payload.(type) {
+		case *pb.BinaryLog_LeaderboardCreate, *pb.BinaryLog_LeaderboardCreateTournament:
+			// playwind L17：全量同步不含榜，跳过的建榜要自己从库里补。不能照收：删榜后才到会留下库里没有的榜。
+			s.wakeLeaderboardSync()
+		}
+		// playwind L15：乱序到达的旧日志被跳过（U1 第二步未做，在线记录靠 L11 全量同步补回，榜靠 L17 按库补）；计数 + 每分钟最多一条 Warn，供线上观测频率
 		skipped := s.binaryLogSkipped.Add(1)
 		now := time.Now().Unix()
 		if prev := s.binaryLogSkipWarnAt.Load(); now-prev >= 60 && s.binaryLogSkipWarnAt.CompareAndSwap(prev, now) {
-			s.logger.Warn("Skipped out-of-order binary log; full state sync will repair",
+			s.logger.Warn("Skipped out-of-order binary log; presence is repaired by full state sync, leaderboards by database sync",
 				append(logFields,
 					zap.Int64("lastVersion", lastVersion),
 					zap.String("payload", fmt.Sprintf("%T", v.Payload)),

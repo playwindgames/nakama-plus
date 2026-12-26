@@ -111,6 +111,7 @@ type (
 		senders                *peerSenders         // playwind L15：直发日志按目标节点的发送队列
 		svcMu                  sync.Mutex           // playwind L14：串行化 onServiceUpdate / 对账
 		pendingRemoval         map[string]time.Time // playwind L14 R2：role/name → 首次发现从 etcd 消失的时刻
+		leaderboardSyncCh      chan struct{}        // playwind L17：建榜消息被跳过时唤醒补榜
 		memberlistMissing      map[string]time.Time // playwind L14 ⑤：在注册表但不在 memberlist 的首次发现时刻
 		membershipMismatchAt   time.Time            // playwind L14 ⑧：两套成员集合开始不一致的时刻
 		lastServicesSig        string               // playwind L14：上次记 Info 时的节点集合
@@ -184,6 +185,7 @@ func NewLocalPeer(db *sql.DB, logger *zap.Logger, name string, metadata map[stri
 		partyIndexOffset:       uberatomic.NewInt64(0),
 		createTime:             createTime,
 		pendingRemoval:         make(map[string]time.Time),
+		leaderboardSyncCh:      make(chan struct{}, 1), // playwind L17
 		memberlistMissing:      make(map[string]time.Time),
 	}
 

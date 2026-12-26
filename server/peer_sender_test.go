@@ -412,7 +412,7 @@ func TestL15SkipCountedAndRateLimited(t *testing.T) {
 	if got := s.binaryLogSkipped.Load(); got != 5 {
 		t.Fatalf("skipped = %d, want 5", got)
 	}
-	entries := logs.FilterMessage("Skipped out-of-order binary log; full state sync will repair").All()
+	entries := logs.FilterMessage("Skipped out-of-order binary log; presence is repaired by full state sync, leaderboards by database sync").All()
 	if len(entries) != 1 {
 		t.Fatalf("warn logs = %d, want 1 (rate limited)", len(entries))
 	}

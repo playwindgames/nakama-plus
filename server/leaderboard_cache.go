@@ -154,6 +154,7 @@ type LeaderboardCache interface {
 	Get(id string) *Leaderboard
 	ListAll(limit int, reverse bool, cursor *LeaderboardAllCursor) ([]*Leaderboard, int, *LeaderboardAllCursor)
 	RefreshAllLeaderboards(ctx context.Context) error
+	SyncMissing(ctx context.Context) (added []string, fresh int, err error) // playwind L17
 	Create(ctx context.Context, id string, authoritative bool, sortOrder, operator int, resetSchedule, metadata string, enableRanks bool) (*Leaderboard, bool, error)
 	Insert(id string, authoritative bool, sortOrder, operator int, resetSchedule, metadata string, createTime int64, enableRanks bool)
 	List(limit int, cursor *LeaderboardListCursor) ([]*Leaderboard, *LeaderboardListCursor, error)
@@ -174,7 +175,16 @@ type LocalLeaderboardCache struct {
 	allList         []*Leaderboard
 	leaderboardList []*Leaderboard // Non-tournament only
 	tournamentList  []*Leaderboard
+
+	// playwind L17：补榜的起点（已读到的最新建榜时间）和上一轮查到的榜，见 leaderboard_cache_sync.go
+	syncFrom time.Time // 由 RWMutex 保护
+	syncMu   sync.Mutex
+	syncSeen map[string]struct{} // 由 syncMu 保护
 }
+
+// leaderboardCacheColumns 与 scanLeaderboardCacheRow 的顺序一一对应。
+const leaderboardCacheColumns = `id, authoritative, sort_order, operator, reset_schedule, metadata, create_time,
+category, description, duration, end_time, join_required, max_size, max_num_score, title, start_time, enable_ranks`
 
 func NewLocalLeaderboardCache(ctx context.Context, logger, startupLogger *zap.Logger, db *sql.DB) LeaderboardCache {
 	l := &LocalLeaderboardCache{
@@ -203,13 +213,10 @@ func (l *LocalLeaderboardCache) RefreshAllLeaderboards(ctx context.Context) erro
 
 	const limit = 10_000
 
-	var createTime pgtype.Timestamptz
+	var createTime time.Time
 	var id string
 	for {
-		query := `
-SELECT id, authoritative, sort_order, operator, reset_schedule, metadata, create_time,
-category, description, duration, end_time, join_required, max_size, max_num_score, title, start_time, enable_ranks
-FROM leaderboard`
+		query := "SELECT " + leaderboardCacheColumns + " FROM leaderboard"
 		params := make([]interface{}, 0, 3)
 		params = append(params, limit)
 		if id != "" {
@@ -226,62 +233,13 @@ FROM leaderboard`
 
 		var count int
 		for rows.Next() {
-			var authoritative bool
-			var sortOrder int
-			var operator int
-			var resetSchedule sql.NullString
-			var metadata string
-			var category int
-			var description string
-			var duration int
-			var endTime pgtype.Timestamptz
-			var joinRequired bool
-			var maxSize int
-			var maxNumScore int
-			var title string
-			var startTime pgtype.Timestamptz
-			var enableRanks bool
-
-			err = rows.Scan(&id, &authoritative, &sortOrder, &operator, &resetSchedule, &metadata, &createTime,
-				&category, &description, &duration, &endTime, &joinRequired, &maxSize, &maxNumScore, &title, &startTime, &enableRanks)
+			leaderboard, rowCreateTime, err := scanLeaderboardCacheRow(rows)
 			if err != nil {
 				_ = rows.Close()
 				l.logger.Error("Error parsing leaderboard cache from database", zap.Error(err))
 				return err
 			}
-
-			leaderboard := &Leaderboard{
-				Id:            id,
-				Authoritative: authoritative,
-				SortOrder:     sortOrder,
-				Operator:      operator,
-
-				Metadata:     metadata,
-				CreateTime:   createTime.Time.Unix(),
-				Category:     category,
-				Description:  description,
-				Duration:     duration,
-				EndTime:      0,
-				JoinRequired: joinRequired,
-				MaxSize:      maxSize,
-				MaxNumScore:  maxNumScore,
-				Title:        title,
-				StartTime:    startTime.Time.Unix(),
-				EnableRanks:  enableRanks,
-			}
-			if resetSchedule.Valid {
-				expr, err := cronexpr.Parse(resetSchedule.String)
-				if err != nil {
-					_ = rows.Close()
-					l.logger.Error("Error parsing leaderboard reset schedule from database", zap.Error(err))
-					return err
-				}
-				leaderboard.ResetScheduleStr = resetSchedule.String
-				leaderboard.ResetSchedule = expr
-			}
-			if endTime.Valid {
-				leaderboard.EndTime = endTime.Time.Unix()
-			}
+			id, createTime = leaderboard.Id, rowCreateTime
 
 			count++
 			leaderboards[id] = leaderboard
@@ -307,9 +265,69 @@ FROM leaderboard`
 	l.allList = allList
 	l.tournamentList = tournamentList
 	l.leaderboardList = leaderboardList
+	l.syncFrom = createTime // playwind L17：之后新建的由 SyncMissing 补
 	l.Unlock()
 
 	return nil
+}
+
+func scanLeaderboardCacheRow(rows *sql.Rows) (*Leaderboard, time.Time, error) {
+	var id string
+	var createTime pgtype.Timestamptz
+	var authoritative bool
+	var sortOrder int
+	var operator int
+	var resetSchedule sql.NullString
+	var metadata string
+	var category int
+	var description string
+	var duration int
+	var endTime pgtype.Timestamptz
+	var joinRequired bool
+	var maxSize int
+	var maxNumScore int
+	var title string
+	var startTime pgtype.Timestamptz
+	var enableRanks bool
+
+	err := rows.Scan(&id, &authoritative, &sortOrder, &operator, &resetSchedule, &metadata, &createTime,
+		&category, &description, &duration, &endTime, &joinRequired, &maxSize, &maxNumScore, &title, &startTime, &enableRanks)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+
+	leaderboard := &Leaderboard{
+		Id:            id,
+		Authoritative: authoritative,
+		SortOrder:     sortOrder,
+		Operator:      operator,
+
+		Metadata:     metadata,
+		CreateTime:   createTime.Time.Unix(),
+		Category:     category,
+		Description:  description,
+		Duration:     duration,
+		EndTime:      0,
+		JoinRequired: joinRequired,
+		MaxSize:      maxSize,
+		MaxNumScore:  maxNumScore,
+		Title:        title,
+		StartTime:    startTime.Time.Unix(),
+		EnableRanks:  enableRanks,
+	}
+	if resetSchedule.Valid {
+		expr, err := cronexpr.Parse(resetSchedule.String)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		leaderboard.ResetScheduleStr = resetSchedule.String
+		leaderboard.ResetSchedule = expr
+	}
+	if endTime.Valid {
+		leaderboard.EndTime = endTime.Time.Unix()
+	}
+
+	return leaderboard, createTime.Time, nil
 }
 
 func (l *LocalLeaderboardCache) Get(id string) *Leaderboard {
