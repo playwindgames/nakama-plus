@@ -717,7 +717,9 @@ func decompressHandler(logger *zap.Logger, h http.Handler) http.HandlerFunc {
 func extractClientAddressFromContext(logger *zap.Logger, config Config, ctx context.Context) (string, string) {
 	var candidateAddresses []string
 	md, _ := metadata.FromIncomingContext(ctx)
-	if ips := md.Get("x-forwarded-for"); len(ips) > 0 {
+	if config.GetSocket().IgnoreForwardedFor {
+		candidateAddresses = connectionAddressFromContext(config, md, ctx)
+	} else if ips := md.Get("x-forwarded-for"); len(ips) > 0 {
 		// Look for gRPC-Gateway / LB header.
 		candidateAddresses = strings.Split(ips[0], ",")
 		// Handle grpc-gateway loopback peer
@@ -738,9 +740,46 @@ func extractClientAddressFromContext(logger *zap.Logger, config Config, ctx cont
 	return extractClientAddress(logger, config, candidateAddresses, ctx, "context")
 }
 
+// connectionAddressFromContext returns only the connection source of a gRPC call, ignoring any client-set
+// X-Forwarded-For. Calls arriving through the embedded grpc-gateway come from the address the gateway dials:
+// loopback by default, or socket.address when that is set. For those the gateway has appended the real HTTP
+// RemoteAddr as the last x-forwarded-for entry (after any value the client sent, including values injected with a
+// Grpc-Metadata- header), so the last entry of the last value is the connection source.
+func connectionAddressFromContext(config Config, md metadata.MD, ctx context.Context) []string {
+	peerInfo, ok := peer.FromContext(ctx)
+	if !ok {
+		return nil
+	}
+	if host, _, err := net.SplitHostPort(peerInfo.Addr.String()); err == nil && isGatewayPeer(config, net.ParseIP(host)) {
+		if values := md.Get("x-forwarded-for"); len(values) > 0 {
+			entries := strings.Split(values[len(values)-1], ",")
+			if last := strings.TrimSpace(entries[len(entries)-1]); last != "" {
+				return []string{last}
+			}
+		}
+	}
+	return []string{peerInfo.Addr.String()}
+}
+
+// isGatewayPeer reports whether a gRPC peer address is where the embedded grpc-gateway dials from: loopback when
+// socket.address is empty (the gateway dials 127.0.0.1), or socket.address itself when it is set to an IP.
+func isGatewayPeer(config Config, ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	address := net.ParseIP(config.GetSocket().Address)
+	return address != nil && !address.IsUnspecified() && address.Equal(ip)
+}
+
 func extractClientAddressFromRequest(logger *zap.Logger, config Config, r *http.Request) (string, string) {
 	var candidateAddresses []string
-	if ips := r.Header.Get("x-forwarded-for"); len(ips) > 0 {
+	if config.GetSocket().IgnoreForwardedFor {
+		// Only the connection source; the client controls X-Forwarded-For.
+		candidateAddresses = []string{r.RemoteAddr}
+	} else if ips := r.Header.Get("x-forwarded-for"); len(ips) > 0 {
 		// Look for a LB header.
 		candidateAddresses = strings.Split(ips, ",")
 	} else {
