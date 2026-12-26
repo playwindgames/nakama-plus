@@ -265,6 +265,9 @@ func main() {
 
 	server.HandleShutdown(ctx, logger, matchRegistry, config.GetShutdownGraceSec(), runtime.Shutdown(), c)
 
+	// Before anything is torn down: online players are read from the live sessions, and lines are counted in metrics.
+	runtime.FlushEvents()
+
 	// Signal cancellation to the global runtime context.
 	ctxCancelFn()
 
