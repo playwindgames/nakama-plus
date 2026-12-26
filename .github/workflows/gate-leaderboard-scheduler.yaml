@@ -65,6 +65,9 @@ on:
       - 'server/core_tournament.go'
       - 'server/core_tournament_test.go'
       - 'server/leaderboard_cache.go'
+      - 'server/leaderboard_cache_sync.go'
+      - 'server/leaderboard_cache_sync_test.go'
+      - 'server/peer_reconcile.go'
       # ⚠️ 锁序检查扫的是**整个 server 包** —— 任何文件里新增「持锁调 Update()」
       #    都该让它红。但把 paths 写成 server/**.go 会让门禁几乎每次都跑，
       #    与「秒级信号」的定位冲突。折中：只列已知会调 Update() 的文件。
@@ -87,6 +90,9 @@ on:
       - 'server/core_tournament.go'
       - 'server/core_tournament_test.go'
       - 'server/leaderboard_cache.go'
+      - 'server/leaderboard_cache_sync.go'
+      - 'server/leaderboard_cache_sync_test.go'
+      - 'server/peer_reconcile.go'
       # ⚠️ 锁序检查扫的是**整个 server 包** —— 任何文件里新增「持锁调 Update()」
       #    都该让它红。但把 paths 写成 server/**.go 会让门禁几乎每次都跑，
       #    与「秒级信号」的定位冲突。折中：只列已知会调 Update() 的文件。
@@ -177,13 +183,13 @@ jobs:
       - name: 跑集成层用例
         run: |
           go test -vet=off -race ./server/ -count=1 -v \
-            -run 'TestLeaderboardSchedulerInvokeCallbackTournament|TestLeaderboardSchedulerInvokeCallbackMissingRow' \
+            -run 'TestLeaderboardSchedulerInvokeCallbackTournament|TestLeaderboardSchedulerInvokeCallbackMissingRow|TestLeaderboardCacheSync' \
             2>&1 | tee /tmp/integration.log
 
       # TEST_DB_REQUIRED 挡住了「跳过」，这一步挡的是另一种沉默失败：
       # -run 正则写错 / 用例被改名 ⇒ 一条都没匹配到 ⇒ go test 报 ok ⇒ job 绿。
       # 「没跑」和「跑过了」在退出码上长得一模一样。
-      - name: 确认三条用例确实跑了
+      - name: 确认用例确实跑了
         run: |
           passed=$(grep -c '^--- PASS' /tmp/integration.log || true)
           skipped=$(grep -c '^--- SKIP' /tmp/integration.log || true)
@@ -192,8 +198,8 @@ jobs:
             echo "::error::有用例被跳过 —— TEST_DB_REQUIRED 应当阻止这种情况，请查环境"
             exit 1
           fi
-          if [ "$passed" -lt 3 ]; then
-            echo "::error::只有 $passed 条用例通过，期望至少 3 条（reset / end 发奖 / 榜已删的容错）。"
+          if [ "$passed" -lt 12 ]; then
+            echo "::error::只有 $passed 条用例通过，期望至少 12 条（reset / end 发奖 / 榜已删的容错 3 条，L17 补榜 9 条）。"
             echo "::error::多半是 -run 正则没匹配上 —— 用例改名了？"
             exit 1
           fi

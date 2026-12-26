@@ -4,6 +4,7 @@
 //   - R2：宽限期到期的移除要在没有 watch 事件时也能生效 ⇒ 定期重读 etcd 条目；
 //   - ⑤ 分裂合回：在注册表里、却持续不在 memberlist 存活成员里的节点 ⇒ memberlist.Join 它，
 //     合回后从 DB 重载榜单缓存（分裂期间只靠 binary log 同步的建榜 / 删榜，合回后补不回来）；
+//   - 补上本节点缺的榜（L17，leaderboard_cache_sync.go）；
 //   - ⑧ 观测：两套成员集合不一致持续超过阈值记 Warn，并上报 gauge。
 package server
 
@@ -45,7 +46,11 @@ func (s *LocalPeer) processClusterReconcile() {
 			if names, addrs := s.memberlistMissingPeers(now); len(addrs) > 0 {
 				s.rejoinMemberlist(names, addrs)
 			}
+			s.syncLeaderboards()
 			lastWarn = s.reportMembership(now, lastWarn)
+
+		case <-s.leaderboardSyncCh:
+			s.syncLeaderboards()
 		}
 	}
 }
@@ -105,7 +110,7 @@ func (s *LocalPeer) rejoinMemberlist(names, addrs []string) {
 }
 
 // onClusterMerged：分裂期间另一侧建 / 删的榜只经 binary log 同步，合回后不会重发 ⇒ 从 DB 重载榜单缓存，
-// 再让调度器重算。已知局限：重载期间若恰好有本节点建榜，可能被重载覆盖（下次合回或重启修正）。
+// 再让调度器重算。重载期间若恰好有本节点建榜，可能被重载覆盖，由下一轮 syncLeaderboards 补回（L17）。
 func (s *LocalPeer) onClusterMerged() {
 	if s.leaderboardCache == nil {
 		return

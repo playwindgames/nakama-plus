@@ -36,6 +36,7 @@ GitHub 跨仓 compare API 返回 404。
 | `L14-etcd-reregister.patch` | etcd 注册自愈：租约丢失 / 键缺失自动重新注册（独立 lessor、串行、换租约撤销旧租约）；回调在本节点注册不健康时不执行（R1）；节点从 etcd 消失后延迟移除（`cluster.registry_removal_grace_sec`，默认 30s，R2）；watch 断开重建；分裂定期对账自动 `memberlist.Join` 并重载榜单缓存；关停有上限 | 单测 U1–U9 + 突变 14 条；t24 三节点集成 I1–I11（5 种 etcd 中断、整分边界、单节点隔离、启动期 etcd 不可达、分裂合回）；C0–C4 |
 | `L15-presence-direct.patch` | presence / 匹配 / 组队日志逐节点直发（原走 gossip，`RetransmitMult` 默认 0 只发一次）；每目标节点有界队列 + goroutine，按节点保序（`cluster.peer_send_queue_size`，默认 4096）；`binary_log_queue_size` 默认 16 → 4096；`RetransmitMult` 未配置取 memberlist 默认 4；接收端补 UpdateTrack；版本号严格递增；乱序跳过与接收入口丢弃计数 + 限频 Warn。U1 第二步（容忍乱序）不做，由 L11 兜底 | 单测 14 条 + 突变 20 条；t24 I1（3/5 节点 20/20）、I2（暂停节点）、I3（并发 20/200、限 CPU、5 节点补齐时间）；C0–C4；TA e2e A/B |
 | `L16-upstream-2570.patch` | 移植上游 #2570（heroiclabs `c1b25da8c`，v3.43.0 之前）：调度器按「已看到的时刻」推进，`Update()` 撞上到期时刻不再跳过回调；不早于创建时间；带重置周期的锦标赛从开始时间起算（第一期不漏）。手工合并保留 L5 定时器侧日志 | 上游 4 条测试（路径改本仓、Runtime 补 peer）+ 突变 6 条；P28_S1 20/20；TA e2e A/B；C0–C4 |
+| `L17-leaderboard-sync.patch` | 每台每 5 秒按数据库补上自己缺的榜（建榜消息晚到被跳过、启动空档、队列满丢消息都能补）；只补缺的，不覆盖、不删除；补完重排一次结算 | 单测 9 组（6 组需真库）+ 突变 14；三节点反复建榜前后对照 |
 | `tooling-ci-gate.patch`    | 锁序检查器、回归套件、CI 门禁                     | 检查器自检 17 项                            |
 
 ⚠️ **`tooling-ci-gate.patch` 不是第七层。** L1~L6 是「把集群能力搬到新基底」的补丁栈，
@@ -55,7 +56,7 @@ for p in L1-module-path L2-cluster-peer L3-three-way L4-console-fields \
          L5-scheduler-hook L6-upstream-2538 tooling-ci-gate L7-group-stream-evict \
          L8-peer-incoming-recover L9-peer-push-pull L10-untrack-remote-node L11-merge-self-heal \
          L12-binlog-queue L13-rank-cache-reconcile L14-etcd-reregister L15-presence-direct \
-         L16-upstream-2570; do
+         L16-upstream-2570 L17-leaderboard-sync; do
   git apply <本目录>/$p.patch || { echo "❌ $p"; break; }
 done
 ```
