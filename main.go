@@ -265,6 +265,9 @@ func main() {
 
 	server.HandleShutdown(ctx, logger, matchRegistry, config.GetShutdownGraceSec(), runtime.Shutdown(), c)
 
+	// Before anything is torn down: built-in event consumers still need the database.
+	runtime.FlushEvents()
+
 	// Signal cancellation to the global runtime context.
 	ctxCancelFn()
 
