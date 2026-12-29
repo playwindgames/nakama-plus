@@ -373,7 +373,8 @@ func (m *Module) sendFailed(err error) {
 }
 
 func (m *Module) sendBatch(batch []pending) error {
-	records, keys := make([]map[string]any, 0, len(batch)), make([]string, 0, len(batch))
+	records, rows := make([]map[string]any, 0, len(batch)), make([]pending, 0, len(batch))
+	var unwanted []pending
 	for _, p := range batch {
 		record, err := m.config.record(p.value)
 		if err != nil {
@@ -382,14 +383,23 @@ func (m *Module) sendBatch(batch []pending) error {
 			}
 			continue
 		}
-		records, keys = append(records, record), append(keys, p.key)
+		if record == nil {
+			unwanted = append(unwanted, p)
+			continue
+		}
+		records, rows = append(records, record), append(rows, p)
+	}
+	if len(unwanted) > 0 {
+		if err := m.store.deletePending(m.ctx, unwanted); err != nil {
+			return err
+		}
 	}
 	if len(records) == 0 {
 		return nil
 	}
 	err := m.post(records)
 	if err == nil {
-		return m.sent(keys)
+		return m.sent(rows)
 	}
 	if !errors.Is(err, errRefused) || len(records) == 1 {
 		return err
@@ -401,12 +411,12 @@ func (m *Module) sendBatch(batch []pending) error {
 	for i := range records {
 		switch one := m.post(records[i : i+1]); {
 		case one == nil:
-			if err := m.sent(keys[i : i+1]); err != nil {
+			if err := m.sent(rows[i : i+1]); err != nil {
 				return err
 			}
 			accepted++
 		case errors.Is(one, errRefused):
-			refused[keys[i]] = one
+			refused[rows[i].key] = one
 		default:
 			return one
 		}
@@ -422,9 +432,9 @@ func (m *Module) sendBatch(batch []pending) error {
 	return nil
 }
 
-func (m *Module) sent(keys []string) error {
-	m.count(metricSent, nil, int64(len(keys)))
-	return m.store.deletePending(m.ctx, keys)
+func (m *Module) sent(rows []pending) error {
+	m.count(metricSent, nil, int64(len(rows)))
+	return m.store.deletePending(m.ctx, rows)
 }
 
 func (m *Module) putAside(key string, reason error) error {

@@ -146,6 +146,10 @@ const savedRole = `(SELECT jsonb_strip_nulls(jsonb_build_object(
 	LEFT JOIN storage t ON t.collection = 'Property' AND t.key = 'String' AND t.user_id = u.id
 	LEFT JOIN storage c ON c.collection = 'Record' AND c.key = 'CurrencyAmountRec' AND c.user_id = u.id)`
 
+// userKeyPrefix starts the outbox key of a player's user properties. There is one row per player, which a later logout
+// replaces, so older values can never arrive after newer ones. The runtime code uses the same key.
+const userKeyPrefix = "user-"
+
 // closeSession removes a session and stores its logout in one statement, so a login never waits for this process in
 // between. It reports false if the row changed since it was read: the player came back.
 func (s *store) closeSession(ctx context.Context, one session, closedAt int64) (bool, error) {
@@ -154,10 +158,15 @@ WITH d AS (
 	DELETE FROM storage WHERE collection = $1 AND key = $2 AND user_id = $3 AND version = $4 RETURNING key, value
 ), e AS (
 	SELECT d.value->>'sid' AS sid, d.value || jsonb_build_object('kind', 'logout', 'uid', d.key, 'closedAt', $5::bigint, 'save', `+savedRole+`) AS value FROM d
+), u AS (
+	INSERT INTO storage (collection, key, user_id, value, version, read, write)
+	SELECT $6, $7::text || (e.value->>'uid'), $3, x.value, md5(x.value::text), 0, 0
+	FROM e, LATERAL (SELECT e.value || '{"kind": "user"}' AS value) x WHERE e.value->'save'->'level' IS NOT NULL
+	ON CONFLICT (collection, key, user_id) DO UPDATE SET value = excluded.value, version = excluded.version, update_time = now()
 )
 INSERT INTO storage (collection, key, user_id, value, version, read, write)
 SELECT $6, e.sid, $3, e.value, md5(e.value::text), 0, 0 FROM e ON CONFLICT DO NOTHING`,
-		sessionCollection, one.userID, systemUserID, one.version, closedAt, outboxCollection)
+		sessionCollection, one.userID, systemUserID, one.version, closedAt, outboxCollection, userKeyPrefix)
 	return n > 0, err
 }
 
@@ -205,9 +214,14 @@ ORDER BY create_time, key LIMIT $3`, outboxCollection, systemUserID, limit)
 	return out, rows.Err()
 }
 
-func (s *store) deletePending(ctx context.Context, keys []string) error {
-	_, err := s.exec(ctx, "DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key = ANY($3::text[])",
-		outboxCollection, systemUserID, keys)
+// deletePending removes what was sent. A row that was replaced in the meantime stays and is sent again.
+func (s *store) deletePending(ctx context.Context, sent []pending) error {
+	keys, versions := make([]string, len(sent)), make([]string, len(sent))
+	for i, p := range sent {
+		keys[i], versions[i] = p.key, p.version
+	}
+	_, err := s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND user_id = $2
+AND (key, version) IN (SELECT * FROM unnest($3::text[], $4::text[]))`, outboxCollection, systemUserID, keys, versions)
 	return err
 }
 

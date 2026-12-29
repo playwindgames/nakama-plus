@@ -11,6 +11,7 @@ import (
 
 const (
 	kindLogout = "logout"
+	kindUser   = "user" // User properties set by the last logout.
 	kindCCU    = "ccu"
 
 	timeLayout = "2006-01-02 15:04:05.000"
@@ -48,6 +49,15 @@ type save struct {
 	Stamina  any `json:"stamina"`
 }
 
+// orZero fills in what the game stores nothing for: it does so until the first stage is passed or a currency is first
+// owned, and reads that as 0. Without a level there is no role, and nothing may be made up.
+func (s save) orZero(value any) any {
+	if value == nil && s.Level != nil {
+		return json.Number("0")
+	}
+	return value
+}
+
 // platforms are the numbers of the event table. The enumeration of the client uses others.
 var platforms = map[string]int{"ios": 0, "android": 1, "pc": 2}
 
@@ -60,7 +70,7 @@ func eventID(kind, key string) uuid.UUID {
 	return uuid.NewV5(eventNamespace, kind+"/"+key)
 }
 
-// record builds what the receiver expects for one stored event.
+// record builds what the receiver expects for one stored event. It returns nil if the configuration leaves nothing to send.
 func (c *config) record(raw []byte) (map[string]any, error) {
 	var e event
 	d := json.NewDecoder(bytes.NewReader(raw))
@@ -69,7 +79,7 @@ func (c *config) record(raw []byte) (map[string]any, error) {
 		return nil, err
 	}
 	data := map[string]any{"#type": "track"}
-	props := map[string]any{"#zone_offset": c.zoneOffset}
+	props := map[string]any{}
 	set := func(own string, value any) {
 		if name := c.propName(own); name != "" && value != "" {
 			props[name] = value
@@ -78,6 +88,11 @@ func (c *config) record(raw []byte) (map[string]any, error) {
 	number := func(own string, value any) {
 		if n, ok := value.(json.Number); ok {
 			set(own, n)
+		}
+	}
+	amounts := func(prefix string) {
+		for own, value := range map[string]any{"gold": e.Save.Gold, "diamond": e.Save.Diamond, "stamina": e.Save.Stamina} {
+			number(prefix+own, e.Save.orZero(value))
 		}
 	}
 	switch e.Kind {
@@ -107,14 +122,19 @@ func (c *config) record(raw []byte) (map[string]any, error) {
 		if name, ok := e.Save.Name.(string); ok {
 			set("logout.role_name", name)
 		}
-		for own, value := range map[string]any{"logout.max_stage": e.Save.MaxStage, "logout.gold": e.Save.Gold,
-			"logout.diamond": e.Save.Diamond, "logout.stamina": e.Save.Stamina} {
-			// The game stores nothing until the first stage is passed or the currency is first owned, and reads that as 0.
-			// Without a level there is no role, and nothing may be made up.
-			if value == nil && e.Save.Level != nil {
-				value = json.Number("0")
-			}
-			number(own, value)
+		number("logout.max_stage", e.Save.orZero(e.Save.MaxStage))
+		amounts("logout.")
+	case kindUser:
+		if e.SessionID == "" || e.UserID == "" || e.ClosedAt <= 0 {
+			return nil, fmt.Errorf("incomplete user properties")
+		}
+		data["#type"] = "user_set"
+		data["#account_id"] = e.UserID
+		data["#time"] = c.format(e.ClosedAt)
+		data["#uuid"] = eventID(kindUser, e.SessionID).String()
+		amounts("user.")
+		if len(props) == 0 {
+			return nil, nil
 		}
 	case kindCCU:
 		data[c.ccuIDKey] = c.ccuID
@@ -131,6 +151,9 @@ func (c *config) record(raw []byte) (map[string]any, error) {
 		set("ccu.server_id", c.serverID)
 	default:
 		return nil, fmt.Errorf("unknown kind %q", e.Kind)
+	}
+	if e.Kind != kindUser {
+		props["#zone_offset"] = c.zoneOffset
 	}
 	data["properties"] = props
 	return map[string]any{"appid": c.appID, "data": data}, nil

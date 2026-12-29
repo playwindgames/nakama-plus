@@ -99,6 +99,18 @@ func (r *receiver) events(name string) []map[string]any {
 	return out
 }
 
+// userSets returns the user properties that were set, in the order they arrived.
+func (r *receiver) userSets() (out []map[string]any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rec := range r.accepted {
+		if d := rec["data"].(map[string]any); d["#type"] == "user_set" {
+			out = append(out, d)
+		}
+	}
+	return
+}
+
 type fixture struct {
 	t     *testing.T
 	db    *sql.DB
@@ -216,7 +228,7 @@ func TestLogoutIsStoredAndSent(t *testing.T) {
 	f.save(gone)
 	f.online(10 * time.Second)
 	m.sweep()
-	if f.count(sessionCollection) != 1 || f.count(outboxCollection) != 1 {
+	if f.count(sessionCollection) != 1 || f.count(outboxCollection) != 2 { // The logout and the user properties.
 		t.Fatalf("sessions %d outbox %d", f.count(sessionCollection), f.count(outboxCollection))
 	}
 	m.sendPending()
@@ -254,6 +266,85 @@ func TestSaveIsReadWhenTheSessionEnds(t *testing.T) {
 	p := f.recv.events("logout")[0]["properties"].(map[string]any)
 	if p["max_battle_id"] != 1203.0 || p["current_level"] != 17.0 || p["total_login_day"] != 5.0 {
 		t.Fatalf("later values were reported: %v", p)
+	}
+}
+
+// logOut ends a session of the player that began after the previous one.
+func (f *fixture) logOut(m *Module, userID string, gold int) {
+	f.t.Helper()
+	f.put(sessionCollection, userID, systemUserID, map[string]any{"sid": uuid.Must(uuid.NewV4()).String(), "openedAt": f.clock.Add(-100 * time.Second).UnixMilli()})
+	f.put("ServerMeta", "LoginSession", userID, map[string]any{"heartbeatAt": f.clock.Add(-90 * time.Second).UnixMilli()})
+	f.put("Property", "Int", userID, map[string]any{"41": 2})
+	f.put("Record", "CurrencyAmountRec", userID, map[string]any{"0": map[string]any{"i": []int{0, gold}}})
+	m.takeOver()
+}
+
+func TestLogoutSetsUserProperties(t *testing.T) {
+	f := newFixture(t)
+	m, _ := f.module(nil)
+	userID, sid := f.online(90 * time.Second)
+	f.save(userID)
+	f.online(90 * time.Second) // Without a role there is nothing to set.
+	m.sweep()
+	m.sendPending()
+	got := f.recv.userSets()
+	if len(got) != 1 || f.count(outboxCollection) != 0 {
+		t.Fatalf("set %v, left %d", got, f.count(outboxCollection))
+	}
+	logout := f.recv.events("logout")
+	if logout[0]["#account_id"] != userID {
+		logout[0] = logout[1]
+	}
+	if !reflect.DeepEqual(got[0], map[string]any{
+		"#type": "user_set", "#account_id": userID, "#time": logout[0]["#time"], "#uuid": eventID("user", sid).String(),
+		"properties": map[string]any{"tmp_gold": 1005690.0, "tmp_diamond": 8102.0, "tmp_stamina": 73.0},
+	}) {
+		t.Fatalf("record: %v", got[0])
+	}
+}
+
+// The receiver was away while the player logged out twice: only the later values may be set.
+func TestLateUserPropertiesDoNotOverwriteNewer(t *testing.T) {
+	f := newFixture(t)
+	m, _ := f.module(nil)
+	userID := uuid.Must(uuid.NewV4()).String()
+	f.logOut(m, userID, 1)
+	f.logOut(m, userID, 2)
+	m.sendPending()
+	got := f.recv.userSets()
+	if len(f.recv.events("logout")) != 2 || len(got) != 1 || got[0]["properties"].(map[string]any)["tmp_gold"] != 2.0 {
+		t.Fatalf("logouts %d, set %v", len(f.recv.events("logout")), got)
+	}
+}
+
+// The player logs out again while the earlier values are on their way.
+func TestUserPropertiesChangedWhileSending(t *testing.T) {
+	f := newFixture(t)
+	m, _ := f.module(nil)
+	userID := uuid.Must(uuid.NewV4()).String()
+	f.logOut(m, userID, 1)
+	first := true
+	f.recv.set(func([]map[string]any) (int, string) {
+		if first {
+			first = false
+			f.logOut(m, userID, 2)
+		}
+		return 200, `{"code":0}`
+	})
+	m.sendPending()
+	got := f.recv.userSets()
+	if len(got) != 2 || got[1]["properties"].(map[string]any)["tmp_gold"] != 2.0 || f.count(outboxCollection) != 0 {
+		t.Fatalf("set %v, left %d", got, f.count(outboxCollection))
+	}
+}
+
+func TestUserPropertiesCanBeSwitchedOff(t *testing.T) {
+	f := newFixture(t)
+	m, _ := f.module(map[string]string{EnvPropNames: "user.gold=,user.diamond=,user.stamina="})
+	f.logOut(m, uuid.Must(uuid.NewV4()).String(), 1)
+	m.sendPending()
+	if len(f.recv.userSets()) != 0 || len(f.recv.events("logout")) != 1 || f.count(outboxCollection) != 0 {
+		t.Fatalf("set %v, left %d", f.recv.userSets(), f.count(outboxCollection))
 	}
 }
 
