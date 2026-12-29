@@ -573,10 +573,10 @@ index 000000000..f371c58ae
 +}
 diff --git a/shushu/module_test.go b/shushu/module_test.go
 new file mode 100644
-index 000000000..9ad006e6c
+index 000000000..a2e0ad17e
 --- /dev/null
 +++ b/shushu/module_test.go
-@@ -0,0 +1,821 @@
+@@ -0,0 +1,848 @@
 +package shushu
 +
 +import (
@@ -913,6 +913,33 @@ index 000000000..9ad006e6c
 +	m.sendPending()
 +	got := f.recv.userSets()
 +	if len(got) != 2 || got[1]["properties"].(map[string]any)["tmp_gold"] != 2.0 || f.count(outboxCollection) != 0 {
++		t.Fatalf("set %v, left %d", got, f.count(outboxCollection))
++	}
++}
++
++// The earlier values are refused while the player logs out again. Only what was refused may be put aside.
++func TestRefusedUserPropertiesDoNotTakeNewerOnesAlong(t *testing.T) {
++	f := newFixture(t)
++	m, _ := f.module(nil)
++	userID := uuid.Must(uuid.NewV4()).String()
++	f.logOut(m, userID, 1)
++	again := false
++	f.recv.set(func(records []map[string]any) (int, string) {
++		for _, r := range records {
++			d := r["data"].(map[string]any)
++			if d["#type"] != "user_set" || d["properties"].(map[string]any)["tmp_gold"] != 1.0 {
++				continue
++			}
++			if len(records) == 1 && !again {
++				again = true
++				f.logOut(m, userID, 2)
++			}
++			return 200, `{"code":-1}`
++		}
++		return 200, `{"code":0}`
++	})
++	m.sendPending()
++	if got := f.recv.userSets(); !again || len(got) != 1 || got[0]["properties"].(map[string]any)["tmp_gold"] != 2.0 || f.count(outboxCollection) != 0 {
 +		t.Fatalf("set %v, left %d", got, f.count(outboxCollection))
 +	}
 +}
@@ -1528,7 +1555,7 @@ index 000000000..26a4a8384
 +}
 diff --git a/shushu/shushu.go b/shushu/shushu.go
 new file mode 100644
-index 000000000..2fe384c4f
+index 000000000..faa466dfc
 --- /dev/null
 +++ b/shushu/shushu.go
 @@ -0,0 +1,490 @@
@@ -1912,7 +1939,7 @@ index 000000000..2fe384c4f
 +	for _, p := range batch {
 +		record, err := m.config.record(p.value)
 +		if err != nil {
-+			if err := m.putAside(p.key, err); err != nil {
++			if err := m.putAside(p, err); err != nil {
 +				return err
 +			}
 +			continue
@@ -1941,7 +1968,7 @@ index 000000000..2fe384c4f
 +
 +	// One bad event is enough for the receiver to refuse them all. Find it, but only blame an event if others get
 +	// through: when all are refused the reason is elsewhere, such as a wrong APPID, and nothing may be put aside.
-+	refused, accepted := map[string]error{}, 0
++	refused, accepted := map[int]error{}, 0
 +	for i := range records {
 +		switch one := m.post(records[i : i+1]); {
 +		case one == nil:
@@ -1950,7 +1977,7 @@ index 000000000..2fe384c4f
 +			}
 +			accepted++
 +		case errors.Is(one, errRefused):
-+			refused[rows[i].key] = one
++			refused[i] = one
 +		default:
 +			return one
 +		}
@@ -1958,8 +1985,8 @@ index 000000000..2fe384c4f
 +	if accepted == 0 {
 +		return err
 +	}
-+	for key, reason := range refused {
-+		if err := m.putAside(key, reason); err != nil {
++	for i, reason := range refused {
++		if err := m.putAside(rows[i], reason); err != nil {
 +			return err
 +		}
 +	}
@@ -1971,12 +1998,12 @@ index 000000000..2fe384c4f
 +	return m.store.deletePending(m.ctx, rows)
 +}
 +
-+func (m *Module) putAside(key string, reason error) error {
-+	if err := m.store.putAside(m.ctx, key); err != nil {
++func (m *Module) putAside(p pending, reason error) error {
++	if err := m.store.putAside(m.ctx, p); err != nil {
 +		return err
 +	}
 +	m.count(metricRejected, nil, 1)
-+	m.logger.Error("shushu: event %s put aside in %s: %v", key, rejectedCollection, reason)
++	m.logger.Error("shushu: event %s put aside in %s: %v", p.key, rejectedCollection, reason)
 +	return nil
 +}
 +
@@ -2024,7 +2051,7 @@ index 000000000..2fe384c4f
 +}
 diff --git a/shushu/store.go b/shushu/store.go
 new file mode 100644
-index 000000000..65d99c2c1
+index 000000000..4213f973d
 --- /dev/null
 +++ b/shushu/store.go
 @@ -0,0 +1,270 @@
@@ -2255,12 +2282,12 @@ index 000000000..65d99c2c1
 +	return err
 +}
 +
-+func (s *store) putAside(ctx context.Context, key string) error {
++func (s *store) putAside(ctx context.Context, p pending) error {
 +	_, err := s.exec(ctx, `
-+WITH d AS (DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key = $3 RETURNING value, version)
++WITH d AS (DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key = $3 AND version = $5 RETURNING value, version)
 +INSERT INTO storage (collection, key, user_id, value, version, read, write)
 +SELECT $4, $3, $2, d.value, d.version, 0, 0 FROM d ON CONFLICT DO NOTHING`,
-+		outboxCollection, systemUserID, key, rejectedCollection)
++		outboxCollection, systemUserID, p.key, rejectedCollection, p.version)
 +	return err
 +}
 +
