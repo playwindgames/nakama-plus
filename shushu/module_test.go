@@ -338,6 +338,33 @@ func TestUserPropertiesChangedWhileSending(t *testing.T) {
 	}
 }
 
+// The earlier values are refused while the player logs out again. Only what was refused may be put aside.
+func TestRefusedUserPropertiesDoNotTakeNewerOnesAlong(t *testing.T) {
+	f := newFixture(t)
+	m, _ := f.module(nil)
+	userID := uuid.Must(uuid.NewV4()).String()
+	f.logOut(m, userID, 1)
+	again := false
+	f.recv.set(func(records []map[string]any) (int, string) {
+		for _, r := range records {
+			d := r["data"].(map[string]any)
+			if d["#type"] != "user_set" || d["properties"].(map[string]any)["tmp_gold"] != 1.0 {
+				continue
+			}
+			if len(records) == 1 && !again {
+				again = true
+				f.logOut(m, userID, 2)
+			}
+			return 200, `{"code":-1}`
+		}
+		return 200, `{"code":0}`
+	})
+	m.sendPending()
+	if got := f.recv.userSets(); !again || len(got) != 1 || got[0]["properties"].(map[string]any)["tmp_gold"] != 2.0 || f.count(outboxCollection) != 0 {
+		t.Fatalf("set %v, left %d", got, f.count(outboxCollection))
+	}
+}
+
 func TestUserPropertiesCanBeSwitchedOff(t *testing.T) {
 	f := newFixture(t)
 	m, _ := f.module(map[string]string{EnvPropNames: "user.gold=,user.diamond=,user.stamina="})

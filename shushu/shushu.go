@@ -378,7 +378,7 @@ func (m *Module) sendBatch(batch []pending) error {
 	for _, p := range batch {
 		record, err := m.config.record(p.value)
 		if err != nil {
-			if err := m.putAside(p.key, err); err != nil {
+			if err := m.putAside(p, err); err != nil {
 				return err
 			}
 			continue
@@ -407,7 +407,7 @@ func (m *Module) sendBatch(batch []pending) error {
 
 	// One bad event is enough for the receiver to refuse them all. Find it, but only blame an event if others get
 	// through: when all are refused the reason is elsewhere, such as a wrong APPID, and nothing may be put aside.
-	refused, accepted := map[string]error{}, 0
+	refused, accepted := map[int]error{}, 0
 	for i := range records {
 		switch one := m.post(records[i : i+1]); {
 		case one == nil:
@@ -416,7 +416,7 @@ func (m *Module) sendBatch(batch []pending) error {
 			}
 			accepted++
 		case errors.Is(one, errRefused):
-			refused[rows[i].key] = one
+			refused[i] = one
 		default:
 			return one
 		}
@@ -424,8 +424,8 @@ func (m *Module) sendBatch(batch []pending) error {
 	if accepted == 0 {
 		return err
 	}
-	for key, reason := range refused {
-		if err := m.putAside(key, reason); err != nil {
+	for i, reason := range refused {
+		if err := m.putAside(rows[i], reason); err != nil {
 			return err
 		}
 	}
@@ -437,12 +437,12 @@ func (m *Module) sent(rows []pending) error {
 	return m.store.deletePending(m.ctx, rows)
 }
 
-func (m *Module) putAside(key string, reason error) error {
-	if err := m.store.putAside(m.ctx, key); err != nil {
+func (m *Module) putAside(p pending, reason error) error {
+	if err := m.store.putAside(m.ctx, p); err != nil {
 		return err
 	}
 	m.count(metricRejected, nil, 1)
-	m.logger.Error("shushu: event %s put aside in %s: %v", key, rejectedCollection, reason)
+	m.logger.Error("shushu: event %s put aside in %s: %v", p.key, rejectedCollection, reason)
 	return nil
 }
 

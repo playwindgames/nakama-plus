@@ -225,12 +225,12 @@ AND (key, version) IN (SELECT * FROM unnest($3::text[], $4::text[]))`, outboxCol
 	return err
 }
 
-func (s *store) putAside(ctx context.Context, key string) error {
+func (s *store) putAside(ctx context.Context, p pending) error {
 	_, err := s.exec(ctx, `
-WITH d AS (DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key = $3 RETURNING value, version)
+WITH d AS (DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key = $3 AND version = $5 RETURNING value, version)
 INSERT INTO storage (collection, key, user_id, value, version, read, write)
 SELECT $4, $3, $2, d.value, d.version, 0, 0 FROM d ON CONFLICT DO NOTHING`,
-		outboxCollection, systemUserID, key, rejectedCollection)
+		outboxCollection, systemUserID, p.key, rejectedCollection, p.version)
 	return err
 }
 
