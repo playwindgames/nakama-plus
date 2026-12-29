@@ -666,6 +666,47 @@ func TestBadEventDoesNotBlockTheRest(t *testing.T) {
 	}
 }
 
+// After an outage more logouts wait than fit into a batch, and the receiver knows no logouts. Everything else must still
+// arrive: a batch holds events of every kind, which is also how a refused kind is told from a wrong configuration.
+func TestRefusedKindDoesNotBlockTheOthers(t *testing.T) {
+	f := newFixture(t)
+	m, _ := f.module(nil)
+	m.takeOver()
+	f.fill(3*sendBatch, f.clock.UnixMilli())
+	if _, err := m.store.addOnlineCount(m.ctx, "TW", f.clock.Truncate(time.Minute).UnixMilli(), 5); err != nil {
+		t.Fatal(err)
+	}
+	userID := uuid.Must(uuid.NewV4()).String()
+	f.put(outboxCollection, userKeyPrefix+userID, systemUserID, map[string]any{"kind": "user", "sid": "s", "uid": userID, "closedAt": 2, "save": map[string]any{"level": 1}})
+	f.recv.set(func(records []map[string]any) (int, string) {
+		for _, r := range records {
+			if r["data"].(map[string]any)["#event_name"] == "logout" {
+				return 200, `{"code":-1}`
+			}
+		}
+		return 200, `{"code":0}`
+	})
+	m.sendPending()
+	if len(f.recv.events("concurrent_connected_users")) != 1 || len(f.recv.userSets()) != 1 || f.count(rejectedCollection) == 0 {
+		t.Fatalf("counts %d, user properties %d, put aside %d", len(f.recv.events("concurrent_connected_users")), len(f.recv.userSets()), f.count(rejectedCollection))
+	}
+}
+
+func TestBatchIsFilledWithWhatThereIs(t *testing.T) {
+	f := newFixture(t)
+	m, _ := f.module(nil)
+	f.fill(2*sendBatch, f.clock.UnixMilli())
+	for _, want := range []int{sendBatch, sendBatch, 0} {
+		batch, err := m.store.pending(m.ctx, sendBatch)
+		if err != nil || len(batch) != want {
+			t.Fatalf("%d events, want %d, %v", len(batch), want, err)
+		}
+		if err := m.store.deletePending(m.ctx, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // The receiver stored the events but the answer was lost: they are sent again under the same #uuid.
 func TestRetryKeepsTheEventID(t *testing.T) {
 	f := newFixture(t)

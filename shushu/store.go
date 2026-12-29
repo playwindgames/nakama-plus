@@ -150,6 +150,9 @@ const savedRole = `(SELECT jsonb_strip_nulls(jsonb_build_object(
 // replaces, so older values can never arrive after newer ones. The runtime code uses the same key.
 const userKeyPrefix = "user-"
 
+// countKeyPrefix starts the outbox key of an online count. All other keys are session IDs of logouts.
+const countKeyPrefix = "ccu-"
+
 // closeSession removes a session and stores its logout in one statement, so a login never waits for this process in
 // between. It reports false if the row changed since it was read: the player came back.
 func (s *store) closeSession(ctx context.Context, one session, closedAt int64) (bool, error) {
@@ -184,7 +187,7 @@ WITH l AS (
 )
 INSERT INTO storage (collection, key, user_id, value, version, read, write)
 SELECT $6, $7, $3, $8::jsonb, md5($8::text), 0, 0 FROM l ON CONFLICT DO NOTHING`,
-		leaseCollection, leaseKey, systemUserID, s.owner, minute, outboxCollection, "ccu-"+strconv.FormatInt(minute, 10), string(value))
+		leaseCollection, leaseKey, systemUserID, s.owner, minute, outboxCollection, countKeyPrefix+strconv.FormatInt(minute, 10), string(value))
 	return n > 0, err
 }
 
@@ -194,13 +197,24 @@ type pending struct {
 	value   []byte
 }
 
-// pending returns waiting events in the order of the primary key, which stays fast with a large backlog. The order does
-// not matter: every event carries its own time.
+// pending returns waiting events, taking turns between online counts, user properties and logouts. If the receiver
+// refuses one kind, the others still get through, and show that the refused events are to blame rather than the
+// configuration. Each kind is a range of the primary key, so this stays fast with a large backlog. The order within a
+// kind does not matter: every event carries its own time.
 func (s *store) pending(ctx context.Context, limit int) ([]pending, error) {
 	ctx, cancelFn := withTimeout(ctx)
 	defer cancelFn()
-	rows, err := s.db.QueryContext(ctx, `SELECT key, version, value FROM storage WHERE collection = $1 AND user_id = $2
-ORDER BY key LIMIT $3`, outboxCollection, systemUserID, limit)
+	rows, err := s.db.QueryContext(ctx, `
+SELECT key, version, value FROM (
+	(SELECT key, version, value, 1 AS kind, row_number() OVER (ORDER BY key) AS turn FROM storage
+		WHERE collection = $1 AND user_id = $2 AND key >= $4 AND key < $4 || 'z' ORDER BY key LIMIT $3)
+	UNION ALL
+	(SELECT key, version, value, 2, row_number() OVER (ORDER BY key) FROM storage
+		WHERE collection = $1 AND user_id = $2 AND key >= $5 AND key < $5 || 'z' ORDER BY key LIMIT $3)
+	UNION ALL
+	(SELECT key, version, value, 3, row_number() OVER (ORDER BY key) FROM storage
+		WHERE collection = $1 AND user_id = $2 AND key < $5 AND key NOT LIKE $4 || '%' ORDER BY key LIMIT $3)
+) x ORDER BY turn, kind LIMIT $3`, outboxCollection, systemUserID, limit, countKeyPrefix, userKeyPrefix)
 	if err != nil {
 		return nil, err
 	}
