@@ -573,10 +573,10 @@ index 000000000..f371c58ae
 +}
 diff --git a/shushu/module_test.go b/shushu/module_test.go
 new file mode 100644
-index 000000000..a2e0ad17e
+index 000000000..03ee3e4b2
 --- /dev/null
 +++ b/shushu/module_test.go
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,933 @@
 +package shushu
 +
 +import (
@@ -1296,7 +1296,7 @@ index 000000000..a2e0ad17e
 +	if n, _ := res.RowsAffected(); n != 1 {
 +		f.t.Fatal("there is no lease")
 +	}
-+	if _, err = f.db.Exec("UPDATE storage SET create_time = to_timestamp($1::bigint / 1000.0) WHERE collection IN ($2, $3)", at, sessionCollection, outboxCollection); err != nil {
++	if _, err = f.db.Exec("UPDATE storage SET create_time = to_timestamp($1::bigint / 1000.0), update_time = to_timestamp($1::bigint / 1000.0) WHERE collection IN ($2, $3)", at, sessionCollection, outboxCollection); err != nil {
 +		f.t.Fatal(err)
 +	}
 +	return at
@@ -1366,6 +1366,91 @@ index 000000000..a2e0ad17e
 +	other.sweep()
 +	if f.closedAt(sid) == 0 {
 +		t.Fatal("a new logout was discarded")
++	}
++}
++
++// fill adds logouts that have been waiting since before reporting was switched off.
++func (f *fixture) fill(n int, at int64) {
++	f.t.Helper()
++	if _, err := f.db.Exec(`INSERT INTO storage (collection, key, user_id, value, version, create_time, update_time)
++		SELECT $1, md5(i::text), $2, jsonb_build_object('kind', 'logout', 'uid', 'u' || i, 'sid', md5(i::text), 'openedAt', 1, 'closedAt', 2),
++		md5(i::text), to_timestamp($3::bigint / 1000.0), to_timestamp($3::bigint / 1000.0) FROM generate_series(1, $4::int) i`,
++		outboxCollection, systemUserID, at, n); err != nil {
++		f.t.Fatal(err)
++	}
++}
++
++// More than one pass can delete: every pass has to get further, and nothing may be sent or ended before all is gone.
++func TestLargeBacklogIsDiscardedInSteps(t *testing.T) {
++	f := newFixture(t)
++	f.clock = time.Now()
++	m, _ := f.module(nil)
++	m.sweep()
++	f.fill(3*discardBatch, f.stopReporting(48*time.Hour))
++	other, _ := f.module(nil)
++	other.discardBudget = 0 // One step in each pass.
++	left := f.count(outboxCollection)
++	for pass := 0; ; pass++ {
++		_, ok := other.takeOver()
++		other.sendPending()
++		if len(f.recv.events("logout")) != 0 {
++			t.Fatal("an old logout was sent")
++		}
++		if ok {
++			break
++		}
++		now := f.count(outboxCollection)
++		if now >= left && now != 0 || pass > 10 {
++			t.Fatalf("pass %d left %d of %d", pass, now, left)
++		}
++		left = now
++	}
++	if n := f.count(outboxCollection); n != 0 {
++		t.Fatalf("%d old rows are left", n)
++	}
++	f.online(90 * time.Second)
++	other.sweep()
++	other.sendPending()
++	if len(f.recv.events("logout")) != 1 {
++		t.Fatal("a new logout was not sent")
++	}
++}
++
++// The row of a player's user properties can be older than what it holds.
++func TestDiscardKeepsUserPropertiesReplacedAfterwards(t *testing.T) {
++	f := newFixture(t)
++	f.clock = time.Now()
++	m, _ := f.module(nil)
++	userID := uuid.Must(uuid.NewV4()).String()
++	f.logOut(m, userID, 1)
++	f.stopReporting(48 * time.Hour)
++	if _, err := f.db.Exec("UPDATE storage SET update_time = now() WHERE key = $1", userKeyPrefix+userID); err != nil {
++		t.Fatal(err)
++	}
++	other, _ := f.module(nil)
++	other.takeOver()
++	if n := f.count(outboxCollection); n != 1 {
++		t.Fatalf("%d rows are left", n)
++	}
++}
++
++// The header can be a credential. It must not follow a redirect to another address.
++func TestRedirectIsNotFollowed(t *testing.T) {
++	f := newFixture(t)
++	reached := false
++	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		reached = true
++		_, _ = w.Write([]byte(`{"code":0}`))
++	}))
++	defer elsewhere.Close()
++	redirect := httptest.NewServer(http.RedirectHandler(elsewhere.URL, http.StatusTemporaryRedirect))
++	defer redirect.Close()
++	m, _ := f.module(map[string]string{EnvReportURL: redirect.URL, EnvHeader: "X-Key: k"})
++	f.online(90 * time.Second)
++	m.sweep()
++	m.sendPending()
++	if reached || f.count(outboxCollection) == 0 || m.failures != 1 {
++		t.Fatalf("reached %v, left %d, failures %d", reached, f.count(outboxCollection), m.failures)
 +	}
 +}
 +
@@ -1555,10 +1640,10 @@ index 000000000..26a4a8384
 +}
 diff --git a/shushu/shushu.go b/shushu/shushu.go
 new file mode 100644
-index 000000000..faa466dfc
+index 000000000..183ae22f5
 --- /dev/null
 +++ b/shushu/shushu.go
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,529 @@
 +// Package shushu reports logouts and the number of online players to the ThinkingData ("shushu") analytics service.
 +//
 +// The runtime code (JS) keeps one storage row per player who is online, written in the same transaction as the login.
@@ -1602,7 +1687,8 @@ index 000000000..faa466dfc
 +
 +	// No maintenance takes this long, so reporting was switched off. What is left from before is discarded instead of
 +	// being reported days or weeks late. After a shorter break everything is still reported.
-+	discardGap = 24 * time.Hour
++	discardGap   = 24 * time.Hour
++	discardBatch = 5000
 +
 +	sendInterval = time.Second
 +	sendTimeout  = 5 * time.Second
@@ -1650,12 +1736,15 @@ index 000000000..faa466dfc
 +	client *http.Client
 +
 +	leaderUntil atomic.Pointer[time.Time]
++	// Set once this node, since it became the leader, knows that no events are left which must not be sent any more.
++	clean atomic.Bool
 +
 +	// Only used by the sweep loop.
-+	gapFrom      int64
-+	discardedGap int64
-+	lastCount    time.Time
-+	nextWarn     time.Time
++	gapFrom       int64
++	discardBudget time.Duration
++	discardedGap  int64
++	lastCount     time.Time
++	nextWarn      time.Time
 +
 +	// Only used by the send loop.
 +	nextSend time.Time
@@ -1696,11 +1785,16 @@ index 000000000..faa466dfc
 +	m := &Module{
 +		logger: opts.Logger, config: c, count: opts.Count, gauge: opts.Gauge, now: time.Now, db: db,
 +		// A restarted node must not mistake the lease of its previous life for its own.
-+		store:  &store{db: db, owner: opts.Node + "/" + uuid.Must(uuid.NewV4()).String()},
-+		client: &http.Client{Timeout: sendTimeout},
++		store: &store{db: db, owner: opts.Node + "/" + uuid.Must(uuid.NewV4()).String()},
++		client: &http.Client{
++			Timeout: sendTimeout,
++			// The configured header can be a credential, and would be sent along to wherever the redirect points.
++			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++		},
 +	}
 +	m.ctx, m.cancelFn = context.WithCancel(context.Background())
 +	m.lastCount = m.now()
++	m.discardBudget = sweepBudget
 +	return m
 +}
 +
@@ -1773,6 +1867,7 @@ index 000000000..faa466dfc
 +		return
 +	}
 +	if !m.leading() {
++		m.clean.Store(false)
 +		m.lastCount = m.now()
 +		m.logger.Info("shushu: this node now reports sessions")
 +	}
@@ -1797,18 +1892,10 @@ index 000000000..faa466dfc
 +	if !m.leading() {
 +		return 0, false
 +	}
-+	if m.gapFrom > 0 && m.gapFrom != m.discardedGap {
-+		// Harmless if another node already did this: only rows older than the gap are touched.
-+		sessions, events, err := m.store.discard(m.ctx, m.gapFrom, discardGap)
-+		if err != nil {
-+			m.warn("cannot discard old rows", err)
-+			return 0, false
-+		}
-+		if sessions+events > 0 {
-+			m.logger.Warn("shushu: reporting was off for more than %s, discarded %d open sessions and %d waiting events from before", discardGap, sessions, events)
-+		}
-+		m.discardedGap = m.gapFrom
++	if m.gapFrom > 0 && m.gapFrom != m.discardedGap && !m.discardOld() {
++		return 0, false
 +	}
++	m.clean.Store(true)
 +
 +	start, now := time.Now(), m.now()
 +	sessions, err := m.store.sessions(m.ctx)
@@ -1842,6 +1929,43 @@ index 000000000..faa466dfc
 +		m.logger.Info("shushu: %d ended sessions are left for the next pass", left)
 +	}
 +	return online, true
++}
++
++// discardOld deletes what is left from before a long gap. It reports false if it failed or ran out of time, and goes on
++// in the next pass. Harmless if another node already did this: only rows older than the gap are touched.
++func (m *Module) discardOld() bool {
++	long, err := m.store.gapLongerThan(m.ctx, m.gapFrom, discardGap)
++	if err != nil {
++		m.warn("cannot discard old rows", err)
++		return false
++	}
++	if long {
++		start, deleted := time.Now(), map[string]int64{}
++		defer func() {
++			if deleted[sessionCollection]+deleted[outboxCollection] > 0 {
++				m.logger.Warn("shushu: reporting was off for more than %s, discarded %d open sessions and %d waiting events from before",
++					discardGap, deleted[sessionCollection], deleted[outboxCollection])
++			}
++		}()
++		for _, collection := range []string{sessionCollection, outboxCollection} {
++			for after := ""; ; {
++				n, next, err := m.store.discard(m.ctx, collection, after, m.gapFrom)
++				if err != nil {
++					m.warn("cannot discard old rows", err)
++					return false
++				}
++				deleted[collection] += n
++				if after = next; after == "" {
++					break
++				}
++				if time.Since(start) > m.discardBudget {
++					return false
++				}
++			}
++		}
++	}
++	m.discardedGap = m.gapFrom
++	return true
 +}
 +
 +// sweep is one pass of the loop: end sessions, and store the online count when a minute begins.
@@ -1899,7 +2023,7 @@ index 000000000..faa466dfc
 +		m.failures = 0
 +		m.gauge(metricFailures, nil, 0)
 +	}
-+	for m.leading() && m.ctx.Err() == nil && !m.now().Before(m.nextSend) {
++	for m.leading() && m.clean.Load() && m.ctx.Err() == nil && !m.now().Before(m.nextSend) {
 +		batch, err := m.store.pending(m.ctx, sendBatch)
 +		if err != nil {
 +			m.sendFailed(err)
@@ -2051,10 +2175,10 @@ index 000000000..faa466dfc
 +}
 diff --git a/shushu/store.go b/shushu/store.go
 new file mode 100644
-index 000000000..4213f973d
+index 000000000..2a06e5544
 --- /dev/null
 +++ b/shushu/store.go
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,280 @@
 +package shushu
 +
 +import (
@@ -2251,11 +2375,13 @@ index 000000000..4213f973d
 +	value   []byte
 +}
 +
++// pending returns waiting events in the order of the primary key, which stays fast with a large backlog. The order does
++// not matter: every event carries its own time.
 +func (s *store) pending(ctx context.Context, limit int) ([]pending, error) {
 +	ctx, cancelFn := withTimeout(ctx)
 +	defer cancelFn()
 +	rows, err := s.db.QueryContext(ctx, `SELECT key, version, value FROM storage WHERE collection = $1 AND user_id = $2
-+ORDER BY create_time, key LIMIT $3`, outboxCollection, systemUserID, limit)
++ORDER BY key LIMIT $3`, outboxCollection, systemUserID, limit)
 +	if err != nil {
 +		return nil, err
 +	}
@@ -2296,25 +2422,33 @@ index 000000000..4213f973d
 +AND create_time < now() - $4::bigint * interval '1 millisecond'`, outboxCollection, systemUserID, kindCCU, age.Milliseconds())
 +}
 +
-+// discard deletes sessions and events from before gapFrom, if the gap lasted longer than minGap. The gap ended when the
-+// lease was taken again, which is recorded as gapTo.
-+func (s *store) discard(ctx context.Context, gapFrom int64, minGap time.Duration) (sessions, events int64, err error) {
++// gapLongerThan tells whether reporting was off for longer than minGap. The gap ended when the lease was taken again,
++// which is recorded as gapTo.
++func (s *store) gapLongerThan(ctx context.Context, gapFrom int64, minGap time.Duration) (longer bool, err error) {
++	ctx, cancelFn := withTimeout(ctx)
++	defer cancelFn()
++	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM storage WHERE collection = $1 AND key = $2 AND user_id = $3
++AND (value->>'gapFrom')::bigint = $4::bigint AND (value->>'gapTo')::bigint - $4::bigint > $5::bigint)`,
++		leaseCollection, leaseKey, systemUserID, gapFrom, minGap.Milliseconds()).Scan(&longer)
++	return longer, err
++}
++
++// discard looks at the next rows of a collection after the given key, and deletes those last written before gapFrom.
++// It returns the key to continue after, or "" at the end. Small steps, because a backlog can be too large for one
++// statement to finish in time.
++func (s *store) discard(ctx context.Context, collection, after string, gapFrom int64) (deleted int64, next string, err error) {
 +	ctx, cancelFn := withTimeout(ctx)
 +	defer cancelFn()
 +	err = s.db.QueryRowContext(ctx, `
-+WITH g AS (
-+	SELECT 1 FROM storage WHERE collection = $1 AND key = $2 AND user_id = $3
-+	AND (value->>'gapFrom')::bigint = $4::bigint AND (value->>'gapTo')::bigint - $4::bigint > $5::bigint
-+), a AS (
-+	DELETE FROM storage WHERE collection = $6 AND user_id = $3 AND EXISTS (SELECT 1 FROM g)
-+	AND create_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
-+), b AS (
-+	DELETE FROM storage WHERE collection = $7 AND user_id = $3 AND EXISTS (SELECT 1 FROM g)
-+	AND create_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
++WITH b AS (
++	SELECT key FROM storage WHERE collection = $1 AND user_id = $2 AND key > $3 ORDER BY key LIMIT $5
++), d AS (
++	DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key > $3 AND key <= (SELECT max(key) FROM b)
++	AND update_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
 +)
-+SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b)`,
-+		leaseCollection, leaseKey, systemUserID, gapFrom, minGap.Milliseconds(), sessionCollection, outboxCollection).Scan(&sessions, &events)
-+	return sessions, events, err
++SELECT (SELECT count(*) FROM d), CASE WHEN count(*) = $5 THEN max(key) ELSE '' END FROM b`,
++		collection, systemUserID, after, gapFrom, discardBatch).Scan(&deleted, &next)
++	return deleted, next, err
 +}
 +
 +func (s *store) backlog(ctx context.Context) (count int64, oldest time.Duration, err error) {
