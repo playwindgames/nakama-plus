@@ -194,11 +194,13 @@ type pending struct {
 	value   []byte
 }
 
+// pending returns waiting events in the order of the primary key, which stays fast with a large backlog. The order does
+// not matter: every event carries its own time.
 func (s *store) pending(ctx context.Context, limit int) ([]pending, error) {
 	ctx, cancelFn := withTimeout(ctx)
 	defer cancelFn()
 	rows, err := s.db.QueryContext(ctx, `SELECT key, version, value FROM storage WHERE collection = $1 AND user_id = $2
-ORDER BY create_time, key LIMIT $3`, outboxCollection, systemUserID, limit)
+ORDER BY key LIMIT $3`, outboxCollection, systemUserID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -239,25 +241,33 @@ func (s *store) dropOldOnlineCounts(ctx context.Context, age time.Duration) (int
 AND create_time < now() - $4::bigint * interval '1 millisecond'`, outboxCollection, systemUserID, kindCCU, age.Milliseconds())
 }
 
-// discard deletes sessions and events from before gapFrom, if the gap lasted longer than minGap. The gap ended when the
-// lease was taken again, which is recorded as gapTo.
-func (s *store) discard(ctx context.Context, gapFrom int64, minGap time.Duration) (sessions, events int64, err error) {
+// gapLongerThan tells whether reporting was off for longer than minGap. The gap ended when the lease was taken again,
+// which is recorded as gapTo.
+func (s *store) gapLongerThan(ctx context.Context, gapFrom int64, minGap time.Duration) (longer bool, err error) {
+	ctx, cancelFn := withTimeout(ctx)
+	defer cancelFn()
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM storage WHERE collection = $1 AND key = $2 AND user_id = $3
+AND (value->>'gapFrom')::bigint = $4::bigint AND (value->>'gapTo')::bigint - $4::bigint > $5::bigint)`,
+		leaseCollection, leaseKey, systemUserID, gapFrom, minGap.Milliseconds()).Scan(&longer)
+	return longer, err
+}
+
+// discard looks at the next rows of a collection after the given key, and deletes those last written before gapFrom.
+// It returns the key to continue after, or "" at the end. Small steps, because a backlog can be too large for one
+// statement to finish in time.
+func (s *store) discard(ctx context.Context, collection, after string, gapFrom int64) (deleted int64, next string, err error) {
 	ctx, cancelFn := withTimeout(ctx)
 	defer cancelFn()
 	err = s.db.QueryRowContext(ctx, `
-WITH g AS (
-	SELECT 1 FROM storage WHERE collection = $1 AND key = $2 AND user_id = $3
-	AND (value->>'gapFrom')::bigint = $4::bigint AND (value->>'gapTo')::bigint - $4::bigint > $5::bigint
-), a AS (
-	DELETE FROM storage WHERE collection = $6 AND user_id = $3 AND EXISTS (SELECT 1 FROM g)
-	AND create_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
-), b AS (
-	DELETE FROM storage WHERE collection = $7 AND user_id = $3 AND EXISTS (SELECT 1 FROM g)
-	AND create_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
+WITH b AS (
+	SELECT key FROM storage WHERE collection = $1 AND user_id = $2 AND key > $3 ORDER BY key LIMIT $5
+), d AS (
+	DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key > $3 AND key <= (SELECT max(key) FROM b)
+	AND update_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
 )
-SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b)`,
-		leaseCollection, leaseKey, systemUserID, gapFrom, minGap.Milliseconds(), sessionCollection, outboxCollection).Scan(&sessions, &events)
-	return sessions, events, err
+SELECT (SELECT count(*) FROM d), CASE WHEN count(*) = $5 THEN max(key) ELSE '' END FROM b`,
+		collection, systemUserID, after, gapFrom, discardBatch).Scan(&deleted, &next)
+	return deleted, next, err
 }
 
 func (s *store) backlog(ctx context.Context) (count int64, oldest time.Duration, err error) {

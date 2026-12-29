@@ -717,7 +717,7 @@ func (f *fixture) stopReporting(ago time.Duration) int64 {
 	if n, _ := res.RowsAffected(); n != 1 {
 		f.t.Fatal("there is no lease")
 	}
-	if _, err = f.db.Exec("UPDATE storage SET create_time = to_timestamp($1::bigint / 1000.0) WHERE collection IN ($2, $3)", at, sessionCollection, outboxCollection); err != nil {
+	if _, err = f.db.Exec("UPDATE storage SET create_time = to_timestamp($1::bigint / 1000.0), update_time = to_timestamp($1::bigint / 1000.0) WHERE collection IN ($2, $3)", at, sessionCollection, outboxCollection); err != nil {
 		f.t.Fatal(err)
 	}
 	return at
@@ -787,6 +787,91 @@ func TestReportingWasOffForDays(t *testing.T) {
 	other.sweep()
 	if f.closedAt(sid) == 0 {
 		t.Fatal("a new logout was discarded")
+	}
+}
+
+// fill adds logouts that have been waiting since before reporting was switched off.
+func (f *fixture) fill(n int, at int64) {
+	f.t.Helper()
+	if _, err := f.db.Exec(`INSERT INTO storage (collection, key, user_id, value, version, create_time, update_time)
+		SELECT $1, md5(i::text), $2, jsonb_build_object('kind', 'logout', 'uid', 'u' || i, 'sid', md5(i::text), 'openedAt', 1, 'closedAt', 2),
+		md5(i::text), to_timestamp($3::bigint / 1000.0), to_timestamp($3::bigint / 1000.0) FROM generate_series(1, $4::int) i`,
+		outboxCollection, systemUserID, at, n); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// More than one pass can delete: every pass has to get further, and nothing may be sent or ended before all is gone.
+func TestLargeBacklogIsDiscardedInSteps(t *testing.T) {
+	f := newFixture(t)
+	f.clock = time.Now()
+	m, _ := f.module(nil)
+	m.sweep()
+	f.fill(3*discardBatch, f.stopReporting(48*time.Hour))
+	other, _ := f.module(nil)
+	other.discardBudget = 0 // One step in each pass.
+	left := f.count(outboxCollection)
+	for pass := 0; ; pass++ {
+		_, ok := other.takeOver()
+		other.sendPending()
+		if len(f.recv.events("logout")) != 0 {
+			t.Fatal("an old logout was sent")
+		}
+		if ok {
+			break
+		}
+		now := f.count(outboxCollection)
+		if now >= left && now != 0 || pass > 10 {
+			t.Fatalf("pass %d left %d of %d", pass, now, left)
+		}
+		left = now
+	}
+	if n := f.count(outboxCollection); n != 0 {
+		t.Fatalf("%d old rows are left", n)
+	}
+	f.online(90 * time.Second)
+	other.sweep()
+	other.sendPending()
+	if len(f.recv.events("logout")) != 1 {
+		t.Fatal("a new logout was not sent")
+	}
+}
+
+// The row of a player's user properties can be older than what it holds.
+func TestDiscardKeepsUserPropertiesReplacedAfterwards(t *testing.T) {
+	f := newFixture(t)
+	f.clock = time.Now()
+	m, _ := f.module(nil)
+	userID := uuid.Must(uuid.NewV4()).String()
+	f.logOut(m, userID, 1)
+	f.stopReporting(48 * time.Hour)
+	if _, err := f.db.Exec("UPDATE storage SET update_time = now() WHERE key = $1", userKeyPrefix+userID); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := f.module(nil)
+	other.takeOver()
+	if n := f.count(outboxCollection); n != 1 {
+		t.Fatalf("%d rows are left", n)
+	}
+}
+
+// The header can be a credential. It must not follow a redirect to another address.
+func TestRedirectIsNotFollowed(t *testing.T) {
+	f := newFixture(t)
+	reached := false
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reached = true
+		_, _ = w.Write([]byte(`{"code":0}`))
+	}))
+	defer elsewhere.Close()
+	redirect := httptest.NewServer(http.RedirectHandler(elsewhere.URL, http.StatusTemporaryRedirect))
+	defer redirect.Close()
+	m, _ := f.module(map[string]string{EnvReportURL: redirect.URL, EnvHeader: "X-Key: k"})
+	f.online(90 * time.Second)
+	m.sweep()
+	m.sendPending()
+	if reached || f.count(outboxCollection) == 0 || m.failures != 1 {
+		t.Fatalf("reached %v, left %d, failures %d", reached, f.count(outboxCollection), m.failures)
 	}
 }
 

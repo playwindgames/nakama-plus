@@ -41,7 +41,8 @@ const (
 
 	// No maintenance takes this long, so reporting was switched off. What is left from before is discarded instead of
 	// being reported days or weeks late. After a shorter break everything is still reported.
-	discardGap = 24 * time.Hour
+	discardGap   = 24 * time.Hour
+	discardBatch = 5000
 
 	sendInterval = time.Second
 	sendTimeout  = 5 * time.Second
@@ -89,12 +90,15 @@ type Module struct {
 	client *http.Client
 
 	leaderUntil atomic.Pointer[time.Time]
+	// Set once this node, since it became the leader, knows that no events are left which must not be sent any more.
+	clean atomic.Bool
 
 	// Only used by the sweep loop.
-	gapFrom      int64
-	discardedGap int64
-	lastCount    time.Time
-	nextWarn     time.Time
+	gapFrom       int64
+	discardBudget time.Duration
+	discardedGap  int64
+	lastCount     time.Time
+	nextWarn      time.Time
 
 	// Only used by the send loop.
 	nextSend time.Time
@@ -135,11 +139,16 @@ func newModule(c *config, opts Options) *Module {
 	m := &Module{
 		logger: opts.Logger, config: c, count: opts.Count, gauge: opts.Gauge, now: time.Now, db: db,
 		// A restarted node must not mistake the lease of its previous life for its own.
-		store:  &store{db: db, owner: opts.Node + "/" + uuid.Must(uuid.NewV4()).String()},
-		client: &http.Client{Timeout: sendTimeout},
+		store: &store{db: db, owner: opts.Node + "/" + uuid.Must(uuid.NewV4()).String()},
+		client: &http.Client{
+			Timeout: sendTimeout,
+			// The configured header can be a credential, and would be sent along to wherever the redirect points.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 	m.ctx, m.cancelFn = context.WithCancel(context.Background())
 	m.lastCount = m.now()
+	m.discardBudget = sweepBudget
 	return m
 }
 
@@ -212,6 +221,7 @@ func (m *Module) renewLease() {
 		return
 	}
 	if !m.leading() {
+		m.clean.Store(false)
 		m.lastCount = m.now()
 		m.logger.Info("shushu: this node now reports sessions")
 	}
@@ -236,18 +246,10 @@ func (m *Module) takeOver() (online int, ok bool) {
 	if !m.leading() {
 		return 0, false
 	}
-	if m.gapFrom > 0 && m.gapFrom != m.discardedGap {
-		// Harmless if another node already did this: only rows older than the gap are touched.
-		sessions, events, err := m.store.discard(m.ctx, m.gapFrom, discardGap)
-		if err != nil {
-			m.warn("cannot discard old rows", err)
-			return 0, false
-		}
-		if sessions+events > 0 {
-			m.logger.Warn("shushu: reporting was off for more than %s, discarded %d open sessions and %d waiting events from before", discardGap, sessions, events)
-		}
-		m.discardedGap = m.gapFrom
+	if m.gapFrom > 0 && m.gapFrom != m.discardedGap && !m.discardOld() {
+		return 0, false
 	}
+	m.clean.Store(true)
 
 	start, now := time.Now(), m.now()
 	sessions, err := m.store.sessions(m.ctx)
@@ -281,6 +283,43 @@ func (m *Module) takeOver() (online int, ok bool) {
 		m.logger.Info("shushu: %d ended sessions are left for the next pass", left)
 	}
 	return online, true
+}
+
+// discardOld deletes what is left from before a long gap. It reports false if it failed or ran out of time, and goes on
+// in the next pass. Harmless if another node already did this: only rows older than the gap are touched.
+func (m *Module) discardOld() bool {
+	long, err := m.store.gapLongerThan(m.ctx, m.gapFrom, discardGap)
+	if err != nil {
+		m.warn("cannot discard old rows", err)
+		return false
+	}
+	if long {
+		start, deleted := time.Now(), map[string]int64{}
+		defer func() {
+			if deleted[sessionCollection]+deleted[outboxCollection] > 0 {
+				m.logger.Warn("shushu: reporting was off for more than %s, discarded %d open sessions and %d waiting events from before",
+					discardGap, deleted[sessionCollection], deleted[outboxCollection])
+			}
+		}()
+		for _, collection := range []string{sessionCollection, outboxCollection} {
+			for after := ""; ; {
+				n, next, err := m.store.discard(m.ctx, collection, after, m.gapFrom)
+				if err != nil {
+					m.warn("cannot discard old rows", err)
+					return false
+				}
+				deleted[collection] += n
+				if after = next; after == "" {
+					break
+				}
+				if time.Since(start) > m.discardBudget {
+					return false
+				}
+			}
+		}
+	}
+	m.discardedGap = m.gapFrom
+	return true
 }
 
 // sweep is one pass of the loop: end sessions, and store the online count when a minute begins.
@@ -338,7 +377,7 @@ func (m *Module) sendPending() {
 		m.failures = 0
 		m.gauge(metricFailures, nil, 0)
 	}
-	for m.leading() && m.ctx.Err() == nil && !m.now().Before(m.nextSend) {
+	for m.leading() && m.clean.Load() && m.ctx.Err() == nil && !m.now().Before(m.nextSend) {
 		batch, err := m.store.pending(m.ctx, sendBatch)
 		if err != nil {
 			m.sendFailed(err)
