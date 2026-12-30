@@ -51,6 +51,7 @@ const (
 	maxBackoff   = 5 * time.Minute
 
 	backlogWarnAge  = 10 * time.Minute
+	backlogCountMax = 10000 // Counting stops here: a larger backlog is reported as this many.
 	warnInterval    = 5 * time.Minute
 	shutdownTimeout = time.Second // For stopping, and again for the lease. The exit margin of deployments has no room for more.
 
@@ -350,7 +351,9 @@ func (m *Module) sweep() {
 		m.count(metricDropped, nil, dropped)
 		m.logger.Warn("shushu: dropped %d online counts that could not be sent within %s", dropped, countMaxAge)
 	}
-	if n, oldest, err := m.store.backlog(m.ctx); err == nil {
+	if n, oldest, err := m.store.backlog(m.ctx); err != nil {
+		m.warn("cannot count the waiting events", err)
+	} else {
 		m.gauge(metricPending, nil, float64(n))
 		m.gauge(metricOldest, nil, oldest.Seconds())
 		if oldest > backlogWarnAge {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -146,7 +147,12 @@ func newFixture(t *testing.T) *fixture {
 		collection VARCHAR(128) NOT NULL, key VARCHAR(128) NOT NULL, user_id UUID NOT NULL, value JSONB NOT NULL DEFAULT '{}',
 		version VARCHAR(32) NOT NULL, read SMALLINT NOT NULL DEFAULT 1, write SMALLINT NOT NULL DEFAULT 1,
 		create_time TIMESTAMPTZ NOT NULL DEFAULT now(), update_time TIMESTAMPTZ NOT NULL DEFAULT now(),
-		PRIMARY KEY (collection, key, user_id))`); err != nil {
+		PRIMARY KEY (collection, key, user_id));
+		-- The other indexes of the real table: the planner may pick one of them instead of the primary key.
+		CREATE INDEX ON storage (collection, read, key, user_id);
+		CREATE INDEX ON storage (collection, read, user_id, key);
+		CREATE INDEX ON storage (collection, user_id, read, key);
+		CREATE INDEX ON storage (user_id)`); err != nil {
 		t.Fatal(err)
 	}
 	return &fixture{t: t, db: db, dsn: cc, recv: newReceiver(t), clock: time.UnixMilli(t0).Truncate(time.Minute).Add(20 * time.Second)}
@@ -172,7 +178,7 @@ func (f *fixture) module(env map[string]string) (*Module, *testLogger) {
 func (f *fixture) put(collection, key, userID string, value map[string]any) {
 	f.t.Helper()
 	raw, _ := json.Marshal(value)
-	if _, err := f.db.Exec(`INSERT INTO storage (collection, key, user_id, value, version) VALUES ($1, $2, $3, $4::text::jsonb, md5($4::text))
+	if _, err := f.db.Exec(`INSERT INTO storage (collection, key, user_id, value, version, read, write) VALUES ($1, $2, $3, $4::text::jsonb, md5($4::text), 0, 0)
 		ON CONFLICT (collection, key, user_id) DO UPDATE SET value = excluded.value, version = excluded.version`,
 		collection, key, userID, string(raw)); err != nil {
 		f.t.Fatal(err)
@@ -834,9 +840,9 @@ func TestReportingWasOffForDays(t *testing.T) {
 // fill adds logouts that have been waiting since before reporting was switched off.
 func (f *fixture) fill(n int, at int64) {
 	f.t.Helper()
-	if _, err := f.db.Exec(`INSERT INTO storage (collection, key, user_id, value, version, create_time, update_time)
+	if _, err := f.db.Exec(`INSERT INTO storage (collection, key, user_id, value, version, read, write, create_time, update_time)
 		SELECT $1, md5(i::text), $2, jsonb_build_object('kind', 'logout', 'uid', 'u' || i, 'sid', md5(i::text), 'openedAt', 1, 'closedAt', 2),
-		md5(i::text), to_timestamp($3::bigint / 1000.0), to_timestamp($3::bigint / 1000.0) FROM generate_series(1, $4::int) i`,
+		md5(i::text), 0, 0, to_timestamp($3::bigint / 1000.0), to_timestamp($3::bigint / 1000.0) FROM generate_series(1, $4::int) i`,
 		outboxCollection, systemUserID, at, n); err != nil {
 		f.t.Fatal(err)
 	}
@@ -879,6 +885,119 @@ func TestLargeBacklogIsDiscardedInSteps(t *testing.T) {
 }
 
 // The row of a player's user properties can be older than what it holds.
+// rowsRead returns how many rows statements on the storage table have read so far.
+func (f *fixture) rowsRead(dbs ...*sql.DB) (n int64) {
+	f.t.Helper()
+	for _, db := range dbs { // Counters of a connection only become visible once it flushes them.
+		if _, err := db.Exec("SELECT pg_stat_force_next_flush()"); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	if err := f.db.QueryRow(`SELECT (SELECT coalesce(sum(idx_tup_read), 0) FROM pg_stat_user_indexes WHERE relid = 'storage'::regclass)
+		+ (SELECT seq_tup_read FROM pg_stat_user_tables WHERE relid = 'storage'::regclass)`).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	return n
+}
+
+// Reading and deleting a batch must not get slower with the size of the backlog, whatever plan PostgreSQL would like:
+// it can switch to a generic one after a few executions, and does not know about a backlog that grew since the last
+// ANALYZE. Set TEST_BACKLOG=1000000 to see the times of a really large one.
+func TestBatchesReadOnlyTheirOwnRows(t *testing.T) {
+	backlog, batches, limit := 30000, 30, 50
+	if v, _ := strconv.Atoi(os.Getenv("TEST_BACKLOG")); v > 0 {
+		backlog = v
+	}
+	for _, analyzed := range []string{"now", "before the backlog", "when empty"} {
+		t.Run("analyzed "+analyzed, func(t *testing.T) {
+			f := newFixture(t)
+			exec := func(q string) {
+				t.Helper()
+				if _, err := f.db.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec("ALTER TABLE storage SET (autovacuum_enabled = false)")
+			if analyzed == "when empty" {
+				exec("ANALYZE storage")
+			}
+			exec(`INSERT INTO storage (collection, key, user_id, version) SELECT 'Property', 'k' || i % 10, md5((i / 10)::text)::uuid, '' FROM generate_series(1, 20000) i`)
+			if analyzed == "before the backlog" {
+				exec("ANALYZE storage")
+			}
+			f.fill(backlog, time.Now().Add(-time.Hour).UnixMilli())
+			exec(`INSERT INTO storage (collection, key, user_id, value, version, read, write)
+				SELECT 'OnlineSessionOutbox', p || i, '` + systemUserID + `', '{}', '', 0, 0 FROM generate_series(1, 5000) i, unnest(ARRAY['ccu-', 'user-']) p`)
+			if analyzed == "now" {
+				exec("ANALYZE storage")
+			}
+			m, _ := f.module(nil)
+			m.db.SetMaxOpenConns(1) // Prepared statements belong to a connection.
+			ctx, before := context.Background(), f.rowsRead(m.db)
+			var slowest time.Duration
+			timed := func(what string, fn func() error) {
+				t.Helper()
+				start := time.Now()
+				if err := fn(); err != nil {
+					t.Fatalf("%s: %v", what, err)
+				}
+				slowest = max(slowest, time.Since(start))
+			}
+			for i := range batches {
+				var got []pending
+				timed(fmt.Sprintf("read %d", i), func() (err error) { got, err = m.store.pending(ctx, limit); return err })
+				kinds := map[string]int{}
+				for _, p := range got {
+					kind, _, _ := strings.Cut(p.key, "-")
+					if kind != "ccu" && kind != "user" {
+						kind = "logout"
+					}
+					kinds[kind]++
+				}
+				if len(got) != limit || kinds["ccu"] < limit/3 || kinds["user"] < limit/3 || kinds["logout"] < limit/3 {
+					t.Fatalf("batch %d has %v", i, kinds)
+				}
+				timed(fmt.Sprintf("delete %d", i), func() error { return m.store.deletePending(ctx, got) })
+			}
+			for i := range batches {
+				timed(fmt.Sprintf("count %d", i), func() error {
+					n, oldest, err := m.store.backlog(ctx)
+					if err == nil && (n != backlogCountMax || oldest < time.Hour) {
+						return fmt.Errorf("%d waiting, the oldest for %v", n, oldest)
+					}
+					return err
+				})
+			}
+			// Two reads of every kind of row, and deleted rows the index still points to.
+			read, most := f.rowsRead(m.db)-before, int64(batches*(limit*20+backlogCountMax))
+			if read > most {
+				t.Errorf("%d batches read %d rows, want at most %d", batches, read, most)
+			}
+			if left, want := f.count(outboxCollection), backlog+10000-batches*limit; left != want {
+				t.Fatalf("%d rows are left, want %d", left, want)
+			}
+			t.Logf("%d rows read, slowest statement %v", read, slowest)
+
+			// Discarding all of it reads every row a few times at most, not once more in every step.
+			slowest, before = 0, f.rowsRead(m.db)
+			for after, i := "", 0; i == 0 || after != ""; i++ {
+				timed(fmt.Sprintf("discard %d", i), func() (err error) {
+					_, after, err = m.store.discard(ctx, outboxCollection, after, time.Now().UnixMilli())
+					return err
+				})
+			}
+			read, most = f.rowsRead(m.db)-before, int64(4*(backlog+10000))
+			if read > most {
+				t.Errorf("discarding read %d rows, want at most %d", read, most)
+			}
+			t.Logf("discarded, %d rows read, slowest statement %v", read, slowest)
+			if left := f.count(outboxCollection); left != 0 {
+				t.Errorf("%d rows are left", left)
+			}
+		})
+	}
+}
+
 func TestDiscardKeepsUserPropertiesReplacedAfterwards(t *testing.T) {
 	f := newFixture(t)
 	f.clock = time.Now()

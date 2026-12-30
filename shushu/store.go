@@ -48,6 +48,12 @@ func openDB(cc pgx.ConnConfig) *sql.DB {
 	c.RuntimeParams["lock_timeout"] = strconv.FormatInt(lockTimeout.Milliseconds(), 10)
 	c.RuntimeParams["statement_timeout"] = strconv.FormatInt(statementTimeout.Milliseconds(), 10)
 	c.RuntimeParams["application_name"] = "nakama-shushu"
+	// The driver prepares every statement. After five executions PostgreSQL may switch to a plan that ignores the
+	// arguments, and guess wrong by orders of magnitude which collection is large.
+	c.RuntimeParams["plan_cache_mode"] = "force_custom_plan"
+	// Statements that want rows in the order of their keys get them from the primary key. PostgreSQL would rather read
+	// a whole collection and sort it when it believes there is next to nothing in it.
+	c.RuntimeParams["enable_sort"] = "off"
 	db := stdlib.OpenDB(*c)
 	db.SetMaxOpenConns(3)
 	db.SetMaxIdleConns(2)
@@ -191,6 +197,12 @@ SELECT $6, $7, $3, $8::jsonb, md5($8::text), 0, 0 FROM l ON CONFLICT DO NOTHING`
 	return n > 0, err
 }
 
+// ownedBySystem goes with every statement that looks for keys in a collection that can be large. Only the system user's
+// rows count: players can write to any collection under their own ID. "IS TRUE" keeps PostgreSQL from using an index that
+// has user_id before key. It would go through all rows of the system user, and it prefers that when it does not know yet
+// how many there are. Unlike a cast, it does not spoil the estimate.
+const ownedBySystem = "(user_id = '" + systemUserID + "') IS TRUE"
+
 type pending struct {
 	key     string
 	version string
@@ -207,14 +219,14 @@ func (s *store) pending(ctx context.Context, limit int) ([]pending, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT key, version, value FROM (
 	(SELECT key, version, value, 1 AS kind, row_number() OVER (ORDER BY key) AS turn FROM storage
-		WHERE collection = $1 AND user_id = $2 AND key >= $4 AND key < $4 || 'z' ORDER BY key LIMIT $3)
+		WHERE collection = $1 AND `+ownedBySystem+` AND key >= $3 AND key < $3 || 'z' ORDER BY key LIMIT $2)
 	UNION ALL
 	(SELECT key, version, value, 2, row_number() OVER (ORDER BY key) FROM storage
-		WHERE collection = $1 AND user_id = $2 AND key >= $5 AND key < $5 || 'z' ORDER BY key LIMIT $3)
+		WHERE collection = $1 AND `+ownedBySystem+` AND key >= $4 AND key < $4 || 'z' ORDER BY key LIMIT $2)
 	UNION ALL
 	(SELECT key, version, value, 3, row_number() OVER (ORDER BY key) FROM storage
-		WHERE collection = $1 AND user_id = $2 AND key < $5 AND key NOT LIKE $4 || '%' ORDER BY key LIMIT $3)
-) x ORDER BY turn, kind LIMIT $3`, outboxCollection, systemUserID, limit, countKeyPrefix, userKeyPrefix)
+		WHERE collection = $1 AND `+ownedBySystem+` AND key < $4 AND key NOT LIKE $3 || '%' ORDER BY key LIMIT $2)
+) x ORDER BY turn, kind LIMIT $2`, outboxCollection, limit, countKeyPrefix, userKeyPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -236,14 +248,14 @@ func (s *store) deletePending(ctx context.Context, sent []pending) error {
 	for i, p := range sent {
 		keys[i], versions[i] = p.key, p.version
 	}
-	_, err := s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND user_id = $2
-AND (key, version) IN (SELECT * FROM unnest($3::text[], $4::text[]))`, outboxCollection, systemUserID, keys, versions)
+	_, err := s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key = ANY($2::text[])
+AND (key, version) IN (SELECT * FROM unnest($2::text[], $3::text[]))`, outboxCollection, keys, versions)
 	return err
 }
 
 func (s *store) putAside(ctx context.Context, p pending) error {
 	_, err := s.exec(ctx, `
-WITH d AS (DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key = $3 AND version = $5 RETURNING value, version)
+WITH d AS (DELETE FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key = $3 AND version = $5 RETURNING value, version)
 INSERT INTO storage (collection, key, user_id, value, version, read, write)
 SELECT $4, $3, $2, d.value, d.version, 0, 0 FROM d ON CONFLICT DO NOTHING`,
 		outboxCollection, systemUserID, p.key, rejectedCollection, p.version)
@@ -251,8 +263,8 @@ SELECT $4, $3, $2, d.value, d.version, 0, 0 FROM d ON CONFLICT DO NOTHING`,
 }
 
 func (s *store) dropOldOnlineCounts(ctx context.Context, age time.Duration) (int64, error) {
-	return s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND value->>'kind' = $3
-AND create_time < now() - $4::bigint * interval '1 millisecond'`, outboxCollection, systemUserID, kindCCU, age.Milliseconds())
+	return s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key >= $2 AND key < $2 || 'z'
+AND create_time < now() - $3::bigint * interval '1 millisecond'`, outboxCollection, countKeyPrefix, age.Milliseconds())
 }
 
 // gapLongerThan tells whether reporting was off for longer than minGap. The gap ended when the lease was taken again,
@@ -274,21 +286,23 @@ func (s *store) discard(ctx context.Context, collection, after string, gapFrom i
 	defer cancelFn()
 	err = s.db.QueryRowContext(ctx, `
 WITH b AS (
-	SELECT key FROM storage WHERE collection = $1 AND user_id = $2 AND key > $3 ORDER BY key LIMIT $5
+	SELECT ctid, key FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key > $2 ORDER BY key LIMIT $4
 ), d AS (
-	DELETE FROM storage WHERE collection = $1 AND user_id = $2 AND key > $3 AND key <= (SELECT max(key) FROM b)
-	AND update_time < to_timestamp($4::bigint / 1000.0) + interval '1 minute' RETURNING 1
+	DELETE FROM storage WHERE ctid = ANY(ARRAY(SELECT ctid FROM b))
+	AND update_time < to_timestamp($3::bigint / 1000.0) + interval '1 minute' RETURNING 1
 )
-SELECT (SELECT count(*) FROM d), CASE WHEN count(*) = $5 THEN max(key) ELSE '' END FROM b`,
-		collection, systemUserID, after, gapFrom, discardBatch).Scan(&deleted, &next)
+SELECT (SELECT count(*) FROM d), CASE WHEN count(*) = $4 THEN max(key) ELSE '' END FROM b`,
+		collection, after, gapFrom, discardBatch).Scan(&deleted, &next)
 	return deleted, next, err
 }
 
+// backlog counts what is waiting, up to backlogCountMax. The age is that of the oldest row it counted.
+// Without the order PostgreSQL may walk the whole table, players' saves included, until it has found enough rows.
 func (s *store) backlog(ctx context.Context) (count int64, oldest time.Duration, err error) {
 	ctx, cancelFn := withTimeout(ctx)
 	defer cancelFn()
 	var seconds float64
 	err = s.db.QueryRowContext(ctx, `SELECT count(*), coalesce(extract(epoch FROM now() - min(create_time)), 0)::float8
-FROM storage WHERE collection = $1 AND user_id = $2`, outboxCollection, systemUserID).Scan(&count, &seconds)
+FROM (SELECT create_time FROM storage WHERE collection = $1 AND `+ownedBySystem+` ORDER BY key LIMIT $2) x`, outboxCollection, backlogCountMax).Scan(&count, &seconds)
 	return count, time.Duration(seconds * float64(time.Second)), err
 }
