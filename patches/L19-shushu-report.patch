@@ -573,7 +573,7 @@ index 000000000..f371c58ae
 +}
 diff --git a/shushu/module_test.go b/shushu/module_test.go
 new file mode 100644
-index 000000000..1b44f879f
+index 000000000..1c8277e75
 --- /dev/null
 +++ b/shushu/module_test.go
 @@ -0,0 +1,1093 @@
@@ -1547,8 +1547,8 @@ index 000000000..1b44f879f
 +					return err
 +				})
 +			}
-+			// Two reads of every kind of row, and deleted rows the index still points to.
-+			read, most := f.rowsRead(m.db)-before, int64(batches*(limit*20+backlogCountMax))
++			// Two reads of every kind of row, and deleted rows the index still points to: they stay while another transaction runs.
++			read, most := f.rowsRead(m.db)-before, int64(batches*(limit*20+backlogCountMax)*3/2)
 +			if read > most {
 +				t.Errorf("%d batches read %d rows, want at most %d", batches, read, most)
 +			}
