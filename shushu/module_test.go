@@ -968,8 +968,8 @@ func TestBatchesReadOnlyTheirOwnRows(t *testing.T) {
 					return err
 				})
 			}
-			// Two reads of every kind of row, and deleted rows the index still points to.
-			read, most := f.rowsRead(m.db)-before, int64(batches*(limit*20+backlogCountMax))
+			// Two reads of every kind of row, and deleted rows the index still points to: they stay while another transaction runs.
+			read, most := f.rowsRead(m.db)-before, int64(batches*(limit*20+backlogCountMax)*3/2)
 			if read > most {
 				t.Errorf("%d batches read %d rows, want at most %d", batches, read, most)
 			}
