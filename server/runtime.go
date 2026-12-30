@@ -351,7 +351,7 @@ type RuntimeEventFunctions struct {
 	sessionEndFunction   RuntimeEventSessionEndFunction
 	eventFunction        RuntimeEventCustomFunction
 	eventPeerFunction    RuntimeEventPeerFunction
-	flushFunction        func()
+	flushFunctions       []func()
 }
 
 type moduleInfo struct {
@@ -3695,9 +3695,12 @@ func (r *Runtime) EventSessionEnd() RuntimeEventSessionEndFunction {
 
 // FlushEvents gives built-in event consumers a bounded amount of time to finish before the server exits.
 func (r *Runtime) FlushEvents() {
-	if fn := r.eventFunctions.flushFunction; fn != nil {
-		fn()
+	// Side by side: the time deployments leave for the exit covers the slowest consumer, not the sum of all.
+	var wg sync.WaitGroup
+	for _, fn := range r.eventFunctions.flushFunctions {
+		wg.Go(fn)
 	}
+	wg.Wait()
 }
 
 func (r *Runtime) EventPeer() RuntimeEventPeerFunction {
