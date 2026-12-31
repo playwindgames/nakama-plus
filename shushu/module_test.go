@@ -1030,6 +1030,62 @@ func TestBatchesReadOnlyTheirOwnRows(t *testing.T) {
 	}
 }
 
+// The online query runs every few seconds. Right after a restore, a major upgrade or on a new database there are no
+// statistics yet; the query must look players up one by one even then instead of reading all of them for each session.
+func TestOnlineQueryReadsOnlyTheOnlinePlayers(t *testing.T) {
+	const players, online = 20000, 1000
+	for _, analyzed := range []string{"never", "when empty", "now"} {
+		t.Run("analyzed "+analyzed, func(t *testing.T) {
+			f := newFixture(t)
+			exec := func(q string) {
+				t.Helper()
+				if _, err := f.db.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec("ALTER TABLE storage SET (autovacuum_enabled = false)")
+			if analyzed == "when empty" {
+				exec("ANALYZE storage")
+			}
+			exec(fmt.Sprintf(`INSERT INTO storage (collection, key, user_id, value, version)
+				SELECT 'ServerMeta', k, md5(i::text)::uuid, jsonb_build_object('heartbeatAt', i, 'activeAt', i), ''
+				FROM generate_series(1, %d) i, unnest(ARRAY['LoginSession', 'CommitMeta']) k`, players))
+			// The last session belongs to a player who no longer exists.
+			exec(fmt.Sprintf(`INSERT INTO storage (collection, key, user_id, value, version, read, write)
+				SELECT 'OnlineSession', md5(i::text)::uuid::text, '%s', '{"openedAt": 1}', 'v', 0, 0
+				FROM generate_series(%d, %d) i`, systemUserID, players-online+2, players+1))
+			if analyzed == "now" {
+				exec("ANALYZE storage")
+			}
+			m, _ := f.module(nil)
+			m.db.SetMaxOpenConns(1)
+			before, start := f.rowsRead(m.db), time.Now()
+			got, err := m.store.sessions(context.Background())
+			if err != nil {
+				t.Fatalf("after %v: %v", time.Since(start), err)
+			}
+			took := time.Since(start)
+			gone := 0
+			for _, one := range got {
+				if one.gone {
+					gone++
+				} else if one.heartbeatAt == 0 || one.heartbeatAt != one.activeAt {
+					t.Fatalf("session of %s has heartbeat %d and activity %d", one.userID, one.heartbeatAt, one.activeAt)
+				}
+			}
+			if len(got) != online || gone != 1 {
+				t.Fatalf("%d sessions, %d without a player, want %d and 1", len(got), gone, online)
+			}
+			read := f.rowsRead(m.db) - before
+			// With statistics, reading all players once is a good plan too.
+			if most := int64(2*players + 5*online); read > most {
+				t.Errorf("read %d rows, want at most %d", read, most)
+			}
+			t.Logf("%d rows read in %v", read, took)
+		})
+	}
+}
+
 // A logout can replace the row of a player while the delete of what was sent waits for that row. The new values stay.
 func TestDeleteKeepsRowReplacedWhileWaiting(t *testing.T) {
 	f := newFixture(t)

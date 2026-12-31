@@ -107,6 +107,8 @@ WHERE collection = $1 AND key = $2 AND user_id = $3 AND value->>'owner' = $4`, l
 }
 
 // sessions reads all open sessions. Fields are read as text: one unreadable object must not fail the whole query.
+// LATERAL with LIMIT makes the database look up each player by itself. With plain joins and no statistics yet (after a
+// restore, a major upgrade, on a new database) it reads all players once for every session and never finishes in time.
 func (s *store) sessions(ctx context.Context) ([]session, error) {
 	ctx, cancelFn := withTimeout(ctx)
 	defer cancelFn()
@@ -114,8 +116,10 @@ func (s *store) sessions(ctx context.Context) ([]session, error) {
 SELECT o.key, o.version, o.value->>'openedAt', c.user_id IS NULL, l.value->>'released', l.value->>'releasedAt',
 	l.value->>'heartbeatAt', l.value->>'acquiredAt', c.value->>'activeAt'
 FROM storage o
-LEFT JOIN storage l ON l.collection = 'ServerMeta' AND l.key = 'LoginSession' AND l.user_id = o.key::uuid
-LEFT JOIN storage c ON c.collection = 'ServerMeta' AND c.key = 'CommitMeta' AND c.user_id = o.key::uuid
+LEFT JOIN LATERAL (SELECT value FROM storage
+	WHERE collection = 'ServerMeta' AND key = 'LoginSession' AND user_id = o.key::uuid LIMIT 1) l ON true
+LEFT JOIN LATERAL (SELECT user_id, value FROM storage
+	WHERE collection = 'ServerMeta' AND key = 'CommitMeta' AND user_id = o.key::uuid LIMIT 1) c ON true
 WHERE o.collection = $1 AND o.user_id = $2`, sessionCollection, systemUserID)
 	if err != nil {
 		return nil, err
