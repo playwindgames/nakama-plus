@@ -54,6 +54,9 @@ func openDB(cc pgx.ConnConfig) *sql.DB {
 	// Statements that want rows in the order of their keys get them from the primary key. PostgreSQL would rather read
 	// a whole collection and sort it when it believes there is next to nothing in it.
 	c.RuntimeParams["enable_sort"] = "off"
+	// Before PostgreSQL 18 a sort that cannot be avoided then looks so expensive that the statement gets compiled first,
+	// which takes far longer than running it.
+	c.RuntimeParams["jit"] = "off"
 	db := stdlib.OpenDB(*c)
 	db.SetMaxOpenConns(3)
 	db.SetMaxIdleConns(2)
@@ -242,29 +245,39 @@ SELECT key, version, value FROM (
 	return out, rows.Err()
 }
 
-// deletePending removes what was sent. A row that was replaced in the meantime stays and is sent again.
+// outboxRow selects where the row with the given key is. Asking for the first row in the order of the keys, rather than
+// for a key equal to the given one, leaves the primary key as the only index to use. When statistics are out of date all
+// indexes look equally good to PostgreSQL, and those with user_id or read before key are walked from end to end.
+func outboxRow(key string) string {
+	return `(SELECT ctid FROM storage WHERE collection = $1 AND ` + ownedBySystem + ` AND key >= ` + key + ` AND key <= ` + key + ` ORDER BY key LIMIT 1)`
+}
+
+// deletePending removes what was sent. A row that was replaced in the meantime stays and is sent again. Its version is
+// compared where the row is deleted, as that can happen while this statement waits for the row.
 func (s *store) deletePending(ctx context.Context, sent []pending) error {
 	keys, versions := make([]string, len(sent)), make([]string, len(sent))
 	for i, p := range sent {
 		keys[i], versions[i] = p.key, p.version
 	}
-	_, err := s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key = ANY($2::text[])
-AND (key, version) IN (SELECT * FROM unnest($2::text[], $3::text[]))`, outboxCollection, keys, versions)
+	_, err := s.exec(ctx, `DELETE FROM storage WHERE ctid = ANY(ARRAY(SELECT `+outboxRow("p.key")+` FROM unnest($2::text[]) p(key)))
+AND version = ANY($3::text[])`, outboxCollection, keys, versions)
 	return err
 }
 
 func (s *store) putAside(ctx context.Context, p pending) error {
 	_, err := s.exec(ctx, `
-WITH d AS (DELETE FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key = $3 AND version = $5 RETURNING value, version)
+WITH d AS (DELETE FROM storage WHERE ctid = `+outboxRow("$3")+` AND version = $5 RETURNING value, version)
 INSERT INTO storage (collection, key, user_id, value, version, read, write)
 SELECT $4, $3, $2, d.value, d.version, 0, 0 FROM d ON CONFLICT DO NOTHING`,
 		outboxCollection, systemUserID, p.key, rejectedCollection, p.version)
 	return err
 }
 
+// dropOldOnlineCounts deletes up to 10000 of them, a week's worth. The next call goes on.
 func (s *store) dropOldOnlineCounts(ctx context.Context, age time.Duration) (int64, error) {
-	return s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key >= $2 AND key < $2 || 'z'
-AND create_time < now() - $3::bigint * interval '1 millisecond'`, outboxCollection, countKeyPrefix, age.Milliseconds())
+	return s.exec(ctx, `DELETE FROM storage WHERE ctid = ANY(ARRAY(
+	SELECT ctid FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key >= $2 AND key < $2 || 'z'
+	AND create_time < now() - $3::bigint * interval '1 millisecond' ORDER BY key LIMIT 10000))`, outboxCollection, countKeyPrefix, age.Milliseconds())
 }
 
 // gapLongerThan tells whether reporting was off for longer than minGap. The gap ended when the lease was taken again,
