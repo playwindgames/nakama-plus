@@ -885,6 +885,17 @@ func TestLargeBacklogIsDiscardedInSteps(t *testing.T) {
 }
 
 // The row of a player's user properties can be older than what it holds.
+// pagesRead returns how many index pages statements on the storage table have read so far. A lookup in an index that
+// does not start with what is looked for returns one row, after going through all of them.
+func (f *fixture) pagesRead(dbs ...*sql.DB) (n int64) {
+	f.t.Helper()
+	f.rowsRead(dbs...)
+	if err := f.db.QueryRow(`SELECT idx_blks_hit + idx_blks_read FROM pg_statio_user_tables WHERE relid = 'storage'::regclass`).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	return n
+}
+
 // rowsRead returns how many rows statements on the storage table have read so far.
 func (f *fixture) rowsRead(dbs ...*sql.DB) (n int64) {
 	f.t.Helper()
@@ -934,6 +945,7 @@ func TestBatchesReadOnlyTheirOwnRows(t *testing.T) {
 			m, _ := f.module(nil)
 			m.db.SetMaxOpenConns(1) // Prepared statements belong to a connection.
 			ctx, before := context.Background(), f.rowsRead(m.db)
+			pagesBefore := f.pagesRead(f.db, m.db) // Including f.db: what filling the table read must not be counted later.
 			var slowest time.Duration
 			timed := func(what string, fn func() error) {
 				t.Helper()
@@ -959,6 +971,9 @@ func TestBatchesReadOnlyTheirOwnRows(t *testing.T) {
 				}
 				timed(fmt.Sprintf("delete %d", i), func() error { return m.store.deletePending(ctx, got) })
 			}
+			if pages, most := f.pagesRead(m.db)-pagesBefore, int64(batches*limit*10); pages > most {
+				t.Errorf("%d batches read %d index pages, want at most %d", batches, pages, most)
+			}
 			for i := range batches {
 				timed(fmt.Sprintf("count %d", i), func() error {
 					n, oldest, err := m.store.backlog(ctx)
@@ -978,6 +993,23 @@ func TestBatchesReadOnlyTheirOwnRows(t *testing.T) {
 			}
 			t.Logf("%d rows read, slowest statement %v", read, slowest)
 
+			slowest, pagesBefore = 0, f.pagesRead(m.db)
+			aside, err := m.store.pending(ctx, batches)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, p := range aside {
+				timed(fmt.Sprintf("put aside %d", i), func() error { return m.store.putAside(ctx, p) })
+			}
+			timed("drop old counts", func() error { _, err := m.store.dropOldOnlineCounts(ctx, time.Hour); return err })
+			if pages, most := f.pagesRead(m.db)-pagesBefore, int64(batches*100); pages > most {
+				t.Errorf("putting %d rows aside read %d index pages, want at most %d", batches, pages, most)
+			}
+			if left, want := f.count(rejectedCollection), batches; left != want {
+				t.Fatalf("%d rows were put aside, want %d", left, want)
+			}
+			t.Logf("put aside, slowest statement %v", slowest)
+
 			// Discarding all of it reads every row a few times at most, not once more in every step.
 			slowest, before = 0, f.rowsRead(m.db)
 			for after, i := "", 0; i == 0 || after != ""; i++ {
@@ -995,6 +1027,59 @@ func TestBatchesReadOnlyTheirOwnRows(t *testing.T) {
 				t.Errorf("%d rows are left", left)
 			}
 		})
+	}
+}
+
+// A logout can replace the row of a player while the delete of what was sent waits for that row. The new values stay.
+func TestDeleteKeepsRowReplacedWhileWaiting(t *testing.T) {
+	f := newFixture(t)
+	m, _ := f.module(nil)
+	ctx := context.Background()
+	// Large enough for PostgreSQL to go straight to the rows, as it does in a real database, rather than read all.
+	if _, err := f.db.Exec("INSERT INTO storage (collection, key, user_id, version) SELECT 'Property', 'k' || i, $1, '' FROM generate_series(1, 20000) i", systemUserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec("ANALYZE storage"); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"user-a", "user-b"} {
+		if _, err := f.db.Exec("INSERT INTO storage (collection, key, user_id, version) VALUES ($1, $2::text, $3, 'old-' || $2::text)", outboxCollection, key, systemUserID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sent, err := m.store.pending(ctx, 10)
+	if err != nil || len(sent) != 2 {
+		t.Fatalf("%d rows, %v", len(sent), err)
+	}
+	tx, err := f.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.Exec("UPDATE storage SET version = 'new' WHERE key = 'user-a'"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- m.store.deletePending(ctx, sent) }()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		select {
+		case err := <-done:
+			t.Fatalf("the delete did not wait: %v", err)
+		default:
+		}
+		if err = f.db.QueryRow("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = 'nakama-shushu' AND wait_event_type = 'Lock' AND datname = current_database())").Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	var left string
+	if err = f.db.QueryRow("SELECT string_agg(key || ' ' || version, ',') FROM storage WHERE collection = $1", outboxCollection).Scan(&left); err != nil || left != "user-a new" {
+		t.Errorf("left %q, %v", left, err)
 	}
 }
 
