@@ -267,7 +267,7 @@ func main() {
 
 	// Before anything is torn down: online players are read from the live sessions, lines are counted in metrics, and
 	// built-in event consumers still need the database.
-	runtime.FlushEvents()
+	runtime.FlushEvents(logger)
 
 	// Signal cancellation to the global runtime context.
 	ctxCancelFn()

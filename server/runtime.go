@@ -3693,12 +3693,21 @@ func (r *Runtime) EventSessionEnd() RuntimeEventSessionEndFunction {
 	return r.eventFunctions.sessionEndFunction
 }
 
-// FlushEvents gives built-in event consumers a bounded amount of time to finish before the server exits.
-func (r *Runtime) FlushEvents() {
+// FlushEvents lets built-in event consumers finish before the server exits. It has no time limit of its own: every
+// consumer must limit itself.
+func (r *Runtime) FlushEvents(logger *zap.Logger) {
 	// Side by side: the time deployments leave for the exit covers the slowest consumer, not the sum of all.
 	var wg sync.WaitGroup
 	for _, fn := range r.eventFunctions.flushFunctions {
-		wg.Go(fn)
+		wg.Go(func() {
+			// A panic here would end the process at once, and with it what the other consumers still have to send.
+			defer func() {
+				if err := recover(); err != nil {
+					logger.Error("Recovered from panic while finishing events", zap.Any("panic", err), zap.Stack("stack"))
+				}
+			}()
+			fn()
+		})
 	}
 	wg.Wait()
 }
