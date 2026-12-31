@@ -657,10 +657,10 @@ index 000000000..f371c58ae
 +}
 diff --git a/shushu/module_test.go b/shushu/module_test.go
 new file mode 100644
-index 000000000..3ac883ae3
+index 000000000..8e02f2337
 --- /dev/null
 +++ b/shushu/module_test.go
-@@ -0,0 +1,1178 @@
+@@ -0,0 +1,1234 @@
 +package shushu
 +
 +import (
@@ -1693,6 +1693,62 @@ index 000000000..3ac883ae3
 +	}
 +}
 +
++// The online query runs every few seconds. Right after a restore, a major upgrade or on a new database there are no
++// statistics yet; the query must look players up one by one even then instead of reading all of them for each session.
++func TestOnlineQueryReadsOnlyTheOnlinePlayers(t *testing.T) {
++	const players, online = 20000, 1000
++	for _, analyzed := range []string{"never", "when empty", "now"} {
++		t.Run("analyzed "+analyzed, func(t *testing.T) {
++			f := newFixture(t)
++			exec := func(q string) {
++				t.Helper()
++				if _, err := f.db.Exec(q); err != nil {
++					t.Fatal(err)
++				}
++			}
++			exec("ALTER TABLE storage SET (autovacuum_enabled = false)")
++			if analyzed == "when empty" {
++				exec("ANALYZE storage")
++			}
++			exec(fmt.Sprintf(`INSERT INTO storage (collection, key, user_id, value, version)
++				SELECT 'ServerMeta', k, md5(i::text)::uuid, jsonb_build_object('heartbeatAt', i, 'activeAt', i), ''
++				FROM generate_series(1, %d) i, unnest(ARRAY['LoginSession', 'CommitMeta']) k`, players))
++			// The last session belongs to a player who no longer exists.
++			exec(fmt.Sprintf(`INSERT INTO storage (collection, key, user_id, value, version, read, write)
++				SELECT 'OnlineSession', md5(i::text)::uuid::text, '%s', '{"openedAt": 1}', 'v', 0, 0
++				FROM generate_series(%d, %d) i`, systemUserID, players-online+2, players+1))
++			if analyzed == "now" {
++				exec("ANALYZE storage")
++			}
++			m, _ := f.module(nil)
++			m.db.SetMaxOpenConns(1)
++			before, start := f.rowsRead(m.db), time.Now()
++			got, err := m.store.sessions(context.Background())
++			if err != nil {
++				t.Fatalf("after %v: %v", time.Since(start), err)
++			}
++			took := time.Since(start)
++			gone := 0
++			for _, one := range got {
++				if one.gone {
++					gone++
++				} else if one.heartbeatAt == 0 || one.heartbeatAt != one.activeAt {
++					t.Fatalf("session of %s has heartbeat %d and activity %d", one.userID, one.heartbeatAt, one.activeAt)
++				}
++			}
++			if len(got) != online || gone != 1 {
++				t.Fatalf("%d sessions, %d without a player, want %d and 1", len(got), gone, online)
++			}
++			read := f.rowsRead(m.db) - before
++			// With statistics, reading all players once is a good plan too.
++			if most := int64(2*players + 5*online); read > most {
++				t.Errorf("read %d rows, want at most %d", read, most)
++			}
++			t.Logf("%d rows read in %v", read, took)
++		})
++	}
++}
++
 +// A logout can replace the row of a player while the delete of what was sent waits for that row. The new values stay.
 +func TestDeleteKeepsRowReplacedWhileWaiting(t *testing.T) {
 +	f := newFixture(t)
@@ -2507,10 +2563,10 @@ index 000000000..1ae4b76df
 +}
 diff --git a/shushu/store.go b/shushu/store.go
 new file mode 100644
-index 000000000..0020e47b7
+index 000000000..d7c1226e7
 --- /dev/null
 +++ b/shushu/store.go
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,325 @@
 +package shushu
 +
 +import (
@@ -2620,6 +2676,8 @@ index 000000000..0020e47b7
 +}
 +
 +// sessions reads all open sessions. Fields are read as text: one unreadable object must not fail the whole query.
++// LATERAL with LIMIT makes the database look up each player by itself. With plain joins and no statistics yet (after a
++// restore, a major upgrade, on a new database) it reads all players once for every session and never finishes in time.
 +func (s *store) sessions(ctx context.Context) ([]session, error) {
 +	ctx, cancelFn := withTimeout(ctx)
 +	defer cancelFn()
@@ -2627,8 +2685,10 @@ index 000000000..0020e47b7
 +SELECT o.key, o.version, o.value->>'openedAt', c.user_id IS NULL, l.value->>'released', l.value->>'releasedAt',
 +	l.value->>'heartbeatAt', l.value->>'acquiredAt', c.value->>'activeAt'
 +FROM storage o
-+LEFT JOIN storage l ON l.collection = 'ServerMeta' AND l.key = 'LoginSession' AND l.user_id = o.key::uuid
-+LEFT JOIN storage c ON c.collection = 'ServerMeta' AND c.key = 'CommitMeta' AND c.user_id = o.key::uuid
++LEFT JOIN LATERAL (SELECT value FROM storage
++	WHERE collection = 'ServerMeta' AND key = 'LoginSession' AND user_id = o.key::uuid LIMIT 1) l ON true
++LEFT JOIN LATERAL (SELECT user_id, value FROM storage
++	WHERE collection = 'ServerMeta' AND key = 'CommitMeta' AND user_id = o.key::uuid LIMIT 1) c ON true
 +WHERE o.collection = $1 AND o.user_id = $2`, sessionCollection, systemUserID)
 +	if err != nil {
 +		return nil, err
