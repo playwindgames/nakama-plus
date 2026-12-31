@@ -1,56 +1,129 @@
 diff --git a/main.go b/main.go
-index 139ab71bd..a3bb3e0f3 100644
+index ba00b5134..4379cb2d1 100644
 --- a/main.go
 +++ b/main.go
-@@ -265,6 +265,9 @@ func main() {
+@@ -265,8 +265,9 @@ func main() {
  
  	server.HandleShutdown(ctx, logger, matchRegistry, config.GetShutdownGraceSec(), runtime.Shutdown(), c)
  
-+	// Before anything is torn down: built-in event consumers still need the database.
-+	runtime.FlushEvents()
-+
+-	// Before anything is torn down: online players are read from the live sessions, and lines are counted in metrics.
+-	runtime.FlushEvents()
++	// Before anything is torn down: online players are read from the live sessions, lines are counted in metrics, and
++	// built-in event consumers still need the database.
++	runtime.FlushEvents(logger)
+ 
  	// Signal cancellation to the global runtime context.
  	ctxCancelFn()
- 
 diff --git a/server/runtime.go b/server/runtime.go
-index fcf4887e6..985606585 100644
+index 985606585..8643dc9f4 100644
 --- a/server/runtime.go
 +++ b/server/runtime.go
-@@ -351,6 +351,7 @@ type RuntimeEventFunctions struct {
+@@ -351,7 +351,7 @@ type RuntimeEventFunctions struct {
  	sessionEndFunction   RuntimeEventSessionEndFunction
  	eventFunction        RuntimeEventCustomFunction
  	eventPeerFunction    RuntimeEventPeerFunction
-+	flushFunction        func()
+-	flushFunction        func()
++	flushFunctions       []func()
  }
  
  type moduleInfo struct {
-@@ -3692,6 +3693,13 @@ func (r *Runtime) EventSessionEnd() RuntimeEventSessionEndFunction {
+@@ -3693,11 +3693,23 @@ func (r *Runtime) EventSessionEnd() RuntimeEventSessionEndFunction {
  	return r.eventFunctions.sessionEndFunction
  }
  
-+// FlushEvents gives built-in event consumers a bounded amount of time to finish before the server exits.
-+func (r *Runtime) FlushEvents() {
-+	if fn := r.eventFunctions.flushFunction; fn != nil {
-+		fn()
+-// FlushEvents gives built-in event consumers a bounded amount of time to finish before the server exits.
+-func (r *Runtime) FlushEvents() {
+-	if fn := r.eventFunctions.flushFunction; fn != nil {
+-		fn()
++// FlushEvents lets built-in event consumers finish before the server exits. It has no time limit of its own: every
++// consumer must limit itself.
++func (r *Runtime) FlushEvents(logger *zap.Logger) {
++	// Side by side: the time deployments leave for the exit covers the slowest consumer, not the sum of all.
++	var wg sync.WaitGroup
++	for _, fn := range r.eventFunctions.flushFunctions {
++		wg.Go(func() {
++			// A panic here would end the process at once, and with it what the other consumers still have to send.
++			defer func() {
++				if err := recover(); err != nil {
++					logger.Error("Recovered from panic while finishing events", zap.Any("panic", err), zap.Stack("stack"))
++				}
++			}()
++			fn()
++		})
+ 	}
++	wg.Wait()
+ }
+ 
+ func (r *Runtime) EventPeer() RuntimeEventPeerFunction {
+diff --git a/server/runtime_flush_test.go b/server/runtime_flush_test.go
+new file mode 100644
+index 000000000..d49174228
+--- /dev/null
++++ b/server/runtime_flush_test.go
+@@ -0,0 +1,50 @@
++package server
++
++import (
++	"testing"
++	"time"
++
++	"go.uber.org/zap"
++	"go.uber.org/zap/zapcore"
++	"go.uber.org/zap/zaptest/observer"
++)
++
++// The time deployments leave for the exit covers the slowest consumer, not the sum of all.
++func TestFlushEventsRunsConsumersSideBySide(t *testing.T) {
++	first, second := make(chan struct{}), make(chan struct{})
++	meet := func(mine, other chan struct{}) func() {
++		return func() {
++			close(mine)
++			select {
++			case <-other:
++			case <-time.After(5 * time.Second):
++				t.Error("a consumer waited for the other one to finish")
++			}
++		}
 +	}
++	finished := false
++	r := &Runtime{eventFunctions: &RuntimeEventFunctions{flushFunctions: []func(){
++		meet(first, second), meet(second, first), func() { time.Sleep(50 * time.Millisecond); finished = true },
++	}}}
++	r.FlushEvents(zap.NewNop())
++	if !finished {
++		t.Error("returned before every consumer was done")
++	}
++	(&Runtime{eventFunctions: &RuntimeEventFunctions{}}).FlushEvents(zap.NewNop())
 +}
 +
- func (r *Runtime) EventPeer() RuntimeEventPeerFunction {
- 	return r.eventFunctions.eventPeerFunction
- }
++// Whatever goes wrong in one consumer, the others still get to finish and the server still shuts down in order.
++func TestFlushEventsSurvivesPanic(t *testing.T) {
++	core, logs := observer.New(zapcore.ErrorLevel)
++	finished := false
++	r := &Runtime{eventFunctions: &RuntimeEventFunctions{flushFunctions: []func(){
++		func() { panic("broken") }, func() { time.Sleep(50 * time.Millisecond); finished = true },
++	}}}
++	r.FlushEvents(zap.New(core))
++	if !finished {
++		t.Error("the other consumer did not finish")
++	}
++	if logs.Len() != 1 {
++		t.Errorf("%d errors logged, want 1", logs.Len())
++	}
++}
 diff --git a/server/runtime_go.go b/server/runtime_go.go
-index b8ebb7ff7..c5fa60334 100644
+index c98dff900..c13c58e72 100644
 --- a/server/runtime_go.go
 +++ b/server/runtime_go.go
-@@ -28,6 +28,7 @@ import (
- 	"github.com/doublemo/nakama-common/api"
+@@ -29,6 +29,7 @@ import (
  	"github.com/doublemo/nakama-common/rtapi"
  	"github.com/doublemo/nakama-common/runtime"
+ 	"github.com/doublemo/nakama-plus/v3/flowlog"
 +	"github.com/doublemo/nakama-plus/v3/shushu"
  	"github.com/doublemo/nakama-plus/v3/social"
  	"github.com/gofrs/uuid/v5"
  	"go.uber.org/atomic"
-@@ -3719,6 +3720,21 @@ func (ri *RuntimeGoInitializer) RegisterMatch(name string, fn func(ctx context.C
+@@ -3720,6 +3721,21 @@ func (ri *RuntimeGoInitializer) RegisterMatch(name string, fn func(ctx context.C
  	return nil
  }
  
@@ -72,9 +145,9 @@ index b8ebb7ff7..c5fa60334 100644
  func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger, db *sql.DB, protojsonMarshaler *protojson.MarshalOptions, config Config, version string, socialClient *social.Client, leaderboardCache LeaderboardCache, leaderboardRankCache LeaderboardRankCache, leaderboardScheduler LeaderboardScheduler, sessionRegistry SessionRegistry, sessionCache SessionCache, statusRegistry StatusRegistry, matchRegistry MatchRegistry, partyRegistry PartyRegistry, tracker Tracker, metrics Metrics, streamManager StreamManager, router MessageRouter, storageIndex StorageIndex, satoriClient runtime.Satori, rootPath string, paths []string, eventQueue *RuntimeEventQueue, matchProvider *MatchProvider, fmCallbackHandler runtime.FmCallbackHandler) ([]string, map[string]RuntimeRpcFunction, map[string]RuntimeBeforeRtFunction, map[string]RuntimeAfterRtFunction, *RuntimeBeforeReqFunctions, *RuntimeAfterReqFunctions, RuntimeMatchmakerMatchedFunction, RuntimeMatchmakerOverrideFunction, RuntimeMatchmakerProcessorFunction, RuntimeTournamentEndFunction, RuntimeTournamentResetFunction, RuntimeLeaderboardResetFunction, RuntimeShutdownFunction, RuntimePurchaseNotificationAppleFunction, RuntimeSubscriptionNotificationAppleFunction, RuntimePurchaseNotificationGoogleFunction, RuntimeSubscriptionNotificationGoogleFunction, map[string]RuntimeStorageIndexFilterFunction, runtime.FleetManager, []*RuntimeHttpHandler, []*RuntimeHttpHandler, *RuntimeEventFunctions, func() []string, error) {
  	runtimeLogger := NewRuntimeGoLogger(logger)
  	node := config.GetName()
-@@ -3798,6 +3814,13 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
- 
- 	startupLogger.Info("Initialising Go runtime provider", zap.String("path", rootPath))
+@@ -3824,6 +3840,13 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
+ 		}
+ 	}
  
 +	// Must run before the JavaScript runtime starts: that reads whether this module is ready from the same environment.
 +	shushuModule, err := newShushuModule(runtimeLogger, config, env, node, metrics)
@@ -86,16 +159,27 @@ index b8ebb7ff7..c5fa60334 100644
  	modulePaths := make([]string, 0)
  	for _, path := range paths {
  		// Skip everything except shared object files.
-@@ -3823,6 +3846,9 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
- 	startupLogger.Info("Go runtime modules loaded")
+@@ -3850,7 +3873,7 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
  
  	events := &RuntimeEventFunctions{}
-+	if shushuModule != nil {
-+		events.flushFunction = shushuModule.Shutdown
+ 	if flowlogModule != nil {
+-		events.flushFunction = func() {
++		events.flushFunctions = append(events.flushFunctions, func() {
+ 			ctx, cancelFn := context.WithTimeout(context.Background(), flowlogModule.ShutdownTimeout())
+ 			defer cancelFn()
+ 			// Lines already handed over by runtime code may still be queued. Leave half of the time for the logouts.
+@@ -3858,7 +3881,10 @@ func NewRuntimeProviderGo(ctx context.Context, logger, startupLogger *zap.Logger
+ 			defer drainCancelFn()
+ 			eventQueue.Drain(drainCtx)
+ 			flowlogModule.Shutdown(ctx)
+-		}
++		})
 +	}
++	if shushuModule != nil {
++		events.flushFunctions = append(events.flushFunctions, shushuModule.Shutdown)
+ 	}
  	if len(initializer.eventFunctions) > 0 {
  		events.eventFunction = func(ctx context.Context, evt *api.Event) {
- 			eventQueue.Queue(func() {
 diff --git a/shushu/config.go b/shushu/config.go
 new file mode 100644
 index 000000000..2ea6da75c
@@ -573,10 +657,10 @@ index 000000000..f371c58ae
 +}
 diff --git a/shushu/module_test.go b/shushu/module_test.go
 new file mode 100644
-index 000000000..1c8277e75
+index 000000000..3ac883ae3
 --- /dev/null
 +++ b/shushu/module_test.go
-@@ -0,0 +1,1093 @@
+@@ -0,0 +1,1178 @@
 +package shushu
 +
 +import (
@@ -1464,6 +1548,17 @@ index 000000000..1c8277e75
 +}
 +
 +// The row of a player's user properties can be older than what it holds.
++// pagesRead returns how many index pages statements on the storage table have read so far. A lookup in an index that
++// does not start with what is looked for returns one row, after going through all of them.
++func (f *fixture) pagesRead(dbs ...*sql.DB) (n int64) {
++	f.t.Helper()
++	f.rowsRead(dbs...)
++	if err := f.db.QueryRow(`SELECT idx_blks_hit + idx_blks_read FROM pg_statio_user_tables WHERE relid = 'storage'::regclass`).Scan(&n); err != nil {
++		f.t.Fatal(err)
++	}
++	return n
++}
++
 +// rowsRead returns how many rows statements on the storage table have read so far.
 +func (f *fixture) rowsRead(dbs ...*sql.DB) (n int64) {
 +	f.t.Helper()
@@ -1513,6 +1608,7 @@ index 000000000..1c8277e75
 +			m, _ := f.module(nil)
 +			m.db.SetMaxOpenConns(1) // Prepared statements belong to a connection.
 +			ctx, before := context.Background(), f.rowsRead(m.db)
++			pagesBefore := f.pagesRead(f.db, m.db) // Including f.db: what filling the table read must not be counted later.
 +			var slowest time.Duration
 +			timed := func(what string, fn func() error) {
 +				t.Helper()
@@ -1538,6 +1634,9 @@ index 000000000..1c8277e75
 +				}
 +				timed(fmt.Sprintf("delete %d", i), func() error { return m.store.deletePending(ctx, got) })
 +			}
++			if pages, most := f.pagesRead(m.db)-pagesBefore, int64(batches*limit*10); pages > most {
++				t.Errorf("%d batches read %d index pages, want at most %d", batches, pages, most)
++			}
 +			for i := range batches {
 +				timed(fmt.Sprintf("count %d", i), func() error {
 +					n, oldest, err := m.store.backlog(ctx)
@@ -1557,6 +1656,23 @@ index 000000000..1c8277e75
 +			}
 +			t.Logf("%d rows read, slowest statement %v", read, slowest)
 +
++			slowest, pagesBefore = 0, f.pagesRead(m.db)
++			aside, err := m.store.pending(ctx, batches)
++			if err != nil {
++				t.Fatal(err)
++			}
++			for i, p := range aside {
++				timed(fmt.Sprintf("put aside %d", i), func() error { return m.store.putAside(ctx, p) })
++			}
++			timed("drop old counts", func() error { _, err := m.store.dropOldOnlineCounts(ctx, time.Hour); return err })
++			if pages, most := f.pagesRead(m.db)-pagesBefore, int64(batches*100); pages > most {
++				t.Errorf("putting %d rows aside read %d index pages, want at most %d", batches, pages, most)
++			}
++			if left, want := f.count(rejectedCollection), batches; left != want {
++				t.Fatalf("%d rows were put aside, want %d", left, want)
++			}
++			t.Logf("put aside, slowest statement %v", slowest)
++
 +			// Discarding all of it reads every row a few times at most, not once more in every step.
 +			slowest, before = 0, f.rowsRead(m.db)
 +			for after, i := "", 0; i == 0 || after != ""; i++ {
@@ -1574,6 +1690,59 @@ index 000000000..1c8277e75
 +				t.Errorf("%d rows are left", left)
 +			}
 +		})
++	}
++}
++
++// A logout can replace the row of a player while the delete of what was sent waits for that row. The new values stay.
++func TestDeleteKeepsRowReplacedWhileWaiting(t *testing.T) {
++	f := newFixture(t)
++	m, _ := f.module(nil)
++	ctx := context.Background()
++	// Large enough for PostgreSQL to go straight to the rows, as it does in a real database, rather than read all.
++	if _, err := f.db.Exec("INSERT INTO storage (collection, key, user_id, version) SELECT 'Property', 'k' || i, $1, '' FROM generate_series(1, 20000) i", systemUserID); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := f.db.Exec("ANALYZE storage"); err != nil {
++		t.Fatal(err)
++	}
++	for _, key := range []string{"user-a", "user-b"} {
++		if _, err := f.db.Exec("INSERT INTO storage (collection, key, user_id, version) VALUES ($1, $2::text, $3, 'old-' || $2::text)", outboxCollection, key, systemUserID); err != nil {
++			t.Fatal(err)
++		}
++	}
++	sent, err := m.store.pending(ctx, 10)
++	if err != nil || len(sent) != 2 {
++		t.Fatalf("%d rows, %v", len(sent), err)
++	}
++	tx, err := f.db.Begin()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = tx.Rollback() }()
++	if _, err = tx.Exec("UPDATE storage SET version = 'new' WHERE key = 'user-a'"); err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan error, 1)
++	go func() { done <- m.store.deletePending(ctx, sent) }()
++	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
++		select {
++		case err := <-done:
++			t.Fatalf("the delete did not wait: %v", err)
++		default:
++		}
++		if err = f.db.QueryRow("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = 'nakama-shushu' AND wait_event_type = 'Lock' AND datname = current_database())").Scan(&waiting); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err = tx.Commit(); err != nil {
++		t.Fatal(err)
++	}
++	if err = <-done; err != nil {
++		t.Fatal(err)
++	}
++	var left string
++	if err = f.db.QueryRow("SELECT string_agg(key || ' ' || version, ',') FROM storage WHERE collection = $1", outboxCollection).Scan(&left); err != nil || left != "user-a new" {
++		t.Errorf("left %q, %v", left, err)
 +	}
 +}
 +
@@ -2338,10 +2507,10 @@ index 000000000..1ae4b76df
 +}
 diff --git a/shushu/store.go b/shushu/store.go
 new file mode 100644
-index 000000000..b5ff6dbb8
+index 000000000..0020e47b7
 --- /dev/null
 +++ b/shushu/store.go
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,321 @@
 +package shushu
 +
 +import (
@@ -2398,6 +2567,9 @@ index 000000000..b5ff6dbb8
 +	// Statements that want rows in the order of their keys get them from the primary key. PostgreSQL would rather read
 +	// a whole collection and sort it when it believes there is next to nothing in it.
 +	c.RuntimeParams["enable_sort"] = "off"
++	// Before PostgreSQL 18 a sort that cannot be avoided then looks so expensive that the statement gets compiled first,
++	// which takes far longer than running it.
++	c.RuntimeParams["jit"] = "off"
 +	db := stdlib.OpenDB(*c)
 +	db.SetMaxOpenConns(3)
 +	db.SetMaxIdleConns(2)
@@ -2586,29 +2758,39 @@ index 000000000..b5ff6dbb8
 +	return out, rows.Err()
 +}
 +
-+// deletePending removes what was sent. A row that was replaced in the meantime stays and is sent again.
++// outboxRow selects where the row with the given key is. Asking for the first row in the order of the keys, rather than
++// for a key equal to the given one, leaves the primary key as the only index to use. When statistics are out of date all
++// indexes look equally good to PostgreSQL, and those with user_id or read before key are walked from end to end.
++func outboxRow(key string) string {
++	return `(SELECT ctid FROM storage WHERE collection = $1 AND ` + ownedBySystem + ` AND key >= ` + key + ` AND key <= ` + key + ` ORDER BY key LIMIT 1)`
++}
++
++// deletePending removes what was sent. A row that was replaced in the meantime stays and is sent again. Its version is
++// compared where the row is deleted, as that can happen while this statement waits for the row.
 +func (s *store) deletePending(ctx context.Context, sent []pending) error {
 +	keys, versions := make([]string, len(sent)), make([]string, len(sent))
 +	for i, p := range sent {
 +		keys[i], versions[i] = p.key, p.version
 +	}
-+	_, err := s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key = ANY($2::text[])
-+AND (key, version) IN (SELECT * FROM unnest($2::text[], $3::text[]))`, outboxCollection, keys, versions)
++	_, err := s.exec(ctx, `DELETE FROM storage WHERE ctid = ANY(ARRAY(SELECT `+outboxRow("p.key")+` FROM unnest($2::text[]) p(key)))
++AND version = ANY($3::text[])`, outboxCollection, keys, versions)
 +	return err
 +}
 +
 +func (s *store) putAside(ctx context.Context, p pending) error {
 +	_, err := s.exec(ctx, `
-+WITH d AS (DELETE FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key = $3 AND version = $5 RETURNING value, version)
++WITH d AS (DELETE FROM storage WHERE ctid = `+outboxRow("$3")+` AND version = $5 RETURNING value, version)
 +INSERT INTO storage (collection, key, user_id, value, version, read, write)
 +SELECT $4, $3, $2, d.value, d.version, 0, 0 FROM d ON CONFLICT DO NOTHING`,
 +		outboxCollection, systemUserID, p.key, rejectedCollection, p.version)
 +	return err
 +}
 +
++// dropOldOnlineCounts deletes up to 10000 of them, a week's worth. The next call goes on.
 +func (s *store) dropOldOnlineCounts(ctx context.Context, age time.Duration) (int64, error) {
-+	return s.exec(ctx, `DELETE FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key >= $2 AND key < $2 || 'z'
-+AND create_time < now() - $3::bigint * interval '1 millisecond'`, outboxCollection, countKeyPrefix, age.Milliseconds())
++	return s.exec(ctx, `DELETE FROM storage WHERE ctid = ANY(ARRAY(
++	SELECT ctid FROM storage WHERE collection = $1 AND `+ownedBySystem+` AND key >= $2 AND key < $2 || 'z'
++	AND create_time < now() - $3::bigint * interval '1 millisecond' ORDER BY key LIMIT 10000))`, outboxCollection, countKeyPrefix, age.Milliseconds())
 +}
 +
 +// gapLongerThan tells whether reporting was off for longer than minGap. The gap ended when the lease was taken again,
